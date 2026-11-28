@@ -326,9 +326,43 @@ bail_out:
 // sel_open_handle_status hijack
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
 extern struct selinux_state selinux_state;
+#endif
+
+#ifdef MODULE
+/*
+ * selinux_kernel_status_page() lost its export on android17 GKI, so the
+ * module build cannot reference it directly (modpost: undefined!).  Resolve
+ * it through kallsyms on first use and skip the status page spoof when the
+ * symbol is unavailable, instead of failing the whole selinux_hide feature.
+ */
+static ksu_selinux_status_page_fn ksu_selinux_status_page __read_mostly = nullptr;
+static bool ksu_selinux_status_page_missing __read_mostly = false;
+
+static struct page *ksu_selinux_kernel_status_page(void)
+{
+	if (!ksu_selinux_status_page) {
+		ksu_selinux_status_page = (ksu_selinux_status_page_fn)
+			find_kernel_symbol_exact("selinux_kernel_status_page");
+		if (!ksu_selinux_status_page && !ksu_selinux_status_page_missing) {
+			ksu_selinux_status_page_missing = true;
+			pr_warn("selinux_hide: selinux_kernel_status_page not found, status spoof disabled\n");
+		}
+	}
+	if (unlikely(!ksu_selinux_status_page))
+		return nullptr;
+
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
+	return ksu_selinux_status_page(&selinux_state);
+#else
+	return ksu_selinux_status_page();
+#endif
+}
+#else
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
 #define ksu_selinux_kernel_status_page() selinux_kernel_status_page(&selinux_state)
 #else
 #define ksu_selinux_kernel_status_page() selinux_kernel_status_page()
+#endif
 #endif
 
 static struct page *ksu_fake_status_page __read_mostly = nullptr;

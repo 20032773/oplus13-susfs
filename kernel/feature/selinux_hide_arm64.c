@@ -27,6 +27,13 @@ static struct page *ksu_fake_status_page __read_mostly;
 // flag to check
 #define KSU_HAS_ARM64_SELINUX_HIDE
 
+/*
+ * selinux_kernel_status_page() is not exported by GKI, so the fallback path
+ * below cannot call it directly.  The callsite hook resolves it via kallsyms
+ * and stores the address here before patching.
+ */
+static ksu_selinux_status_page_fn sh_selinux_status_page_fn __read_mostly = nullptr;
+
 #define __ksym_size(callsite)	ksu_get_ksym_size(callsite, (256 * sizeof(uint32_t)))
 #define patch_arm64_branches_trampolined(callsite, symbol_addr, hook)	\
 	arm64_branch_patch_trampolined(callsite, __ksym_size(callsite), symbol_addr, (uintptr_t)hook, true)
@@ -54,10 +61,12 @@ __attribute__((used)) struct page *sh_selinux_kernel_status_page(void)
 	return ksu_fake_status_page;
 
 orig_page:
+	if (unlikely(!sh_selinux_status_page_fn))
+		return nullptr;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
-	return selinux_kernel_status_page(&selinux_state);
+	return sh_selinux_status_page_fn(state);
 #else
-	return selinux_kernel_status_page();
+	return sh_selinux_status_page_fn();
 #endif
 }
 
@@ -67,6 +76,8 @@ static void patch_branch_sel_open_handle_status(void)
 	uintptr_t symbol_addr = kallsyms_lookup_retry("selinux_kernel_status_page");
 	if (!symbol_addr || !target_callsite)
 		goto hook_classic;
+
+	sh_selinux_status_page_fn = (ksu_selinux_status_page_fn)symbol_addr;
 
 	int ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_selinux_kernel_status_page);
 	pr_info("selinux_hide: hook_site: sel_open_handle_status->selinux_kernel_status_page ret: %d \n", ret);
@@ -167,15 +178,26 @@ static inline void sh_swap_seqno(struct av_decision *avd)
 }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
+static void (*security_compute_av_user_fn)(struct selinux_state *state, u32 ssid,
+					   u32 tsid, u16 tclass,
+					   struct av_decision *avd) __read_mostly = nullptr;
+
 static void sh_security_compute_av_user(struct selinux_state *state, u32 ssid, u32 tsid, u16 tclass, struct av_decision *avd)
 {
-	security_compute_av_user(state, ssid, tsid, tclass, avd);
+	if (unlikely(!security_compute_av_user_fn))
+		return;
+	security_compute_av_user_fn(state, ssid, tsid, tclass, avd);
 	sh_swap_seqno(avd);
 }
 #else
+static void (*security_compute_av_user_fn)(u32 ssid, u32 tsid, u16 tclass,
+					   struct av_decision *avd) __read_mostly = nullptr;
+
 static void sh_security_compute_av_user(u32 ssid, u32 tsid, u16 tclass, struct av_decision *avd)
 {
-	security_compute_av_user(ssid, tsid, tclass, avd);
+	if (unlikely(!security_compute_av_user_fn))
+		return;
+	security_compute_av_user_fn(ssid, tsid, tclass, avd);
 	sh_swap_seqno(avd);
 }
 #endif
@@ -228,8 +250,12 @@ static void patch_branches_selinux_transaction_write(void)
 #else
 	target_callsite = kallsyms_lookup_retry("sel_write_access");
 	symbol_addr = kallsyms_lookup_retry("security_compute_av_user");
-	if (!symbol_addr || !target_callsite)
+	if (!symbol_addr || !target_callsite) {
+		pr_warn("selinux_hide: security_compute_av_user not found, avd seqno spoof skipped\n");
 		goto hook_classic;
+	}
+
+	security_compute_av_user_fn = (typeof(security_compute_av_user_fn))symbol_addr;
 
 	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_compute_av_user);
 	pr_info("selinux_hide: hook_site: sel_write_access->security_compute_av_user ret: %d \n", ret);
@@ -302,12 +328,21 @@ static __nocfi int sh_security_context_to_sid_core(const char *scontext, u32 sco
 }
 #endif
 
+/*
+ * security_context_to_sid() is not exported by GKI either.  The wrappers
+ * below are only installed when the security_context_to_sid_core callsite
+ * hook failed, and both patch helpers resolve the fallback through kallsyms
+ * before installing them.
+ */
+static void *security_context_to_sid_fn __read_mostly = nullptr;
+
 #define SECURITY_CONTEXT_TO_SID_sstate	struct selinux_state *state, const char *scontext, u32 scontext_len, u32 *sid, gfp_t gfp
 __overloaded static int sh_security_context_to_sstate(SECURITY_CONTEXT_TO_SID_sstate)
 {
 	bool hidden = ksu_hide_match_context(scontext, scontext_len);
-	assume(!!&security_context_to_sid);
-	int ret = ((typeof(sh_security_context_to_sstate) *)(void *)security_context_to_sid)(state, scontext, scontext_len, sid, gfp);
+	if (unlikely(!security_context_to_sid_fn))
+		return -EINVAL;
+	int ret = ((typeof(sh_security_context_to_sstate) *)(void *)security_context_to_sid_fn)(state, scontext, scontext_len, sid, gfp);
 	return hidden ? -EINVAL : ret;
 }
 
@@ -315,8 +350,9 @@ __overloaded static int sh_security_context_to_sstate(SECURITY_CONTEXT_TO_SID_ss
 __overloaded static int sh_security_context_to_sid_gfp(SECURITY_CONTEXT_TO_SID_gfp)
 {
 	bool hidden = ksu_hide_match_context(scontext, scontext_len);
-	assume(!!&security_context_to_sid);
-	int ret = ((typeof(sh_security_context_to_sid_gfp) *)(void *)security_context_to_sid)(scontext, scontext_len, sid, gfp);
+	if (unlikely(!security_context_to_sid_fn))
+		return -EINVAL;
+	int ret = ((typeof(sh_security_context_to_sid_gfp) *)(void *)security_context_to_sid_fn)(scontext, scontext_len, sid, gfp);
 	return hidden ? -EINVAL : ret;
 }
 
@@ -324,8 +360,9 @@ __overloaded static int sh_security_context_to_sid_gfp(SECURITY_CONTEXT_TO_SID_g
 __overloaded static int sh_security_context_to_sid_legacy(SECURITY_CONTEXT_TO_SID_legacy)
 {
 	bool hidden = ksu_hide_match_context(scontext, scontext_len);
-	assume(!!&security_context_to_sid);
-	int ret = ((typeof(sh_security_context_to_sid_legacy) *)(void *)security_context_to_sid)(scontext, scontext_len, sid);
+	if (unlikely(!security_context_to_sid_fn))
+		return -EINVAL;
+	int ret = ((typeof(sh_security_context_to_sid_legacy) *)(void *)security_context_to_sid_fn)(scontext, scontext_len, sid);
 	return hidden ? -EINVAL : ret;
 }
 
@@ -353,8 +390,12 @@ static inline int patch_branch_context_to_sid_inode_setxattr(void)
 noncore_xattr:;
 	target_callsite = kallsyms_lookup_retry("selinux_inode_setxattr");
 	symbol_addr = kallsyms_lookup_retry("security_context_to_sid");
-	if (!symbol_addr || !target_callsite)
+	if (!symbol_addr || !target_callsite) {
+		pr_warn("selinux_hide: security_context_to_sid not found, setxattr fallback skipped\n");
 		goto failure_xattr;
+	}
+
+	security_context_to_sid_fn = (void *)symbol_addr;
 
 	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_overloaded);
 	pr_info("selinux_hide: hook_site: selinux_inode_setxattr->security_context_to_sid ret: %d \n", ret);
@@ -397,8 +438,12 @@ noncore_procattr:;
 	if (!target_callsite)
 		target_callsite = kallsyms_lookup_retry("selinux_setprocattr");
 	symbol_addr = kallsyms_lookup_retry("security_context_to_sid");
-	if (!symbol_addr || !target_callsite)
+	if (!symbol_addr || !target_callsite) {
+		pr_warn("selinux_hide: security_context_to_sid not found, setprocattr fallback skipped\n");
 		goto failure_procattr;
+	}
+
+	security_context_to_sid_fn = (void *)symbol_addr;
 
 	ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, (uintptr_t)&sh_security_context_to_sid_overloaded);
 	pr_info("selinux_hide: hook_site: selinux_setprocattr->security_context_to_sid ret: %d \n", ret);

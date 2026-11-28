@@ -22,6 +22,18 @@ void ksu_selinux_hide_exit();
 void ksu_susfs_selinux_hide_init(void);
 #endif
 
+/*
+ * selinux_kernel_status_page() is not EXPORT_SYMBOL()ed on GKI.  Keep the
+ * calling convention in one place so the built-in and module paths agree.
+ */
+struct page;
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
+struct selinux_state;
+typedef struct page *(*ksu_selinux_status_page_fn)(struct selinux_state *state);
+#else
+typedef struct page *(*ksu_selinux_status_page_fn)(void);
+#endif
+
 static int sepol_expected_argc(u32 cmd);
 
 // flex array

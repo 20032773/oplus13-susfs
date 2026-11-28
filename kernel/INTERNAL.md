@@ -96,6 +96,9 @@ list a fragment in the Makefile as a separate object.
 ### selinux_hide
 - we have a thin implementation downstream
 - no kallsyms reliance, we hunt file operations instead, we try to keep this if possible.
+- module builds are the exception: the few unexported SELinux helpers this
+  implementation calls directly (status page, context parse, av compute) are
+  resolved through kallsyms and fall back to native behaviour when missing.
 
 ### safe mode
 - the implementation accepts 3x VOLUME_UP or 3x VOLUME_DOWN to trigger safemode
