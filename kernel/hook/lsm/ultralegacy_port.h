@@ -11,7 +11,7 @@
  */
 
 /*
- * Old-kernel mount_hide layer for lsm_hooks_ultralegacy.c, kept in this file
+ * Old-kernel mount_hide layer for lsm/ultralegacy.c, kept in this file
  * so the upstream hook file only needs a one-line include and a couple of
  * call-site tweaks.
  *

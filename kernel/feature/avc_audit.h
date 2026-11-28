@@ -14,7 +14,7 @@
 #ifndef __KSU_H_SLOW_AVC_AUDIT_HOOK
 #define __KSU_H_SLOW_AVC_AUDIT_HOOK
 
-#include "../feature/avc_spoof.h"
+#include "avc_spoof.h"
 
 static bool ksu_selinux_hide_enabled;
 static u32 cached_su_sid;
@@ -51,7 +51,7 @@ static __always_inline void ksu_slow_avc_audit_inline(u32 *tsid)
 	*tsid = priv_app_sid;
 }
 
-#include "slow_avc_audit_port.h"
+#include "avc_audit_port.h"
 
 #if defined(CONFIG_AUDIT) && defined(CONFIG_ARM64) && defined(CONFIG_KALLSYMS)
 
