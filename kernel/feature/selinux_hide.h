@@ -228,6 +228,7 @@ enum ksu_hide_query_mode {
 	KSU_HIDE_QUERY_LABEL,
 	KSU_HIDE_QUERY_ACCESS,
 	KSU_HIDE_QUERY_PAIR,
+	KSU_HIDE_QUERY_TRANS,
 };
 
 struct ksu_hide_token {
@@ -365,7 +366,7 @@ static __always_inline bool ksu_hide_filter(const char *str, size_t limit,
 					    enum ksu_hide_query_mode mode,
 					    bool poison)
 {
-	struct ksu_hide_token src, tgt, cls;
+	struct ksu_hide_token src, tgt, cls, task;
 	size_t cursor = 0;
 	size_t index = 0;
 
@@ -381,7 +382,7 @@ static __always_inline bool ksu_hide_filter(const char *str, size_t limit,
 	if (!ksu_hide_next_token(str, limit, &cursor, &tgt))
 		return false;
 
-	if (mode == KSU_HIDE_QUERY_ACCESS) {
+	if (mode == KSU_HIDE_QUERY_ACCESS || mode == KSU_HIDE_QUERY_TRANS) {
 		if (!ksu_hide_next_token(str, limit, &cursor, &cls))
 			return false;
 
@@ -396,10 +397,20 @@ static __always_inline bool ksu_hide_filter(const char *str, size_t limit,
 			return false;
 	}
 
+	/* /validatetrans parses old, new, class, task in that order.  The
+	 * fourth token is the task context and stock resolves it too.
+	 */
+	if (mode == KSU_HIDE_QUERY_TRANS &&
+	    !ksu_hide_next_token(str, limit, &cursor, &task))
+		return false;
+
 	if (ksu_hide_type_filter(&src, poison))
 		return true;
 	if (ksu_hide_type_filter(&tgt, poison))
 		return true;
+
+	if (mode == KSU_HIDE_QUERY_TRANS)
+		return ksu_hide_type_filter(&task, poison);
 
 	if (mode == KSU_HIDE_QUERY_ACCESS)
 		return ksu_hide_rule_filter(&src, &tgt, poison);

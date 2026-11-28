@@ -190,6 +190,81 @@ skip_destroy:
 	return selinux_transaction_write_fn(file, buf, size, pos);
 }
 
+static ssize_t (*sel_write_validatetrans_fn)(struct file *file,
+					     const char __user *buf,
+					     size_t count, loff_t *pos)
+	__read_mostly = nullptr;
+
+/*
+ * /validatetrans is a direct write, not a transaction: it parses old, new,
+ * class and task, then resolves the three contexts.  It is another context
+ * oracle, so call the stock handler first (permission and error behaviour),
+ * then turn a recognized hidden transition into the same -EINVAL an absent
+ * context produces.  A permission denial stays -EACCES.
+ */
+static __nocfi ssize_t ksu_sel_write_validatetrans(struct file *file,
+						   const char __user *buf,
+						   size_t count, loff_t *pos)
+{
+	ssize_t ret = sel_write_validatetrans_fn(file, buf, count, pos);
+	char *kbuf;
+	bool hidden;
+
+	if (!ksu_selinux_hide_enabled)
+		return ret;
+
+	if (!ksu_is_seccomp_enabled())
+		return ret;
+
+	if (current_uid().val < 10000)
+		return ret;
+
+	if (!count || count >= PAGE_SIZE)
+		return ret;
+
+	kbuf = kmalloc(count + 1, GFP_KERNEL);
+	if (!kbuf)
+		return ret;
+
+	if (copy_from_user(kbuf, buf, count)) {
+		kfree(kbuf);
+		return ret;
+	}
+	kbuf[count] = '\0';
+	hidden = ksu_hide_filter(kbuf, count, KSU_HIDE_QUERY_TRANS, true);
+	kfree(kbuf);
+
+	if (hidden && (ret > 0 || ret == -EPERM))
+		ret = -EINVAL;
+
+	return ret;
+}
+
+static void ksu_init_hook_validatetrans_write(void)
+{
+	struct path path;
+	const char *selinux_validatetrans = "/sys/fs/selinux/validatetrans";
+
+	int error = kern_path(selinux_validatetrans, LOOKUP_FOLLOW, &path);
+	if (error)
+		return;
+
+	if (!path.dentry || !d_inode(path.dentry))
+		goto bail_out;
+
+	struct file_operations *fops = (struct file_operations *)d_inode(path.dentry)->i_fop;
+	if (!fops || !fops->write)
+		goto bail_out;
+
+	sel_write_validatetrans_fn = fops->write;
+	int ret = patch_ro_slot((uintptr_t)&fops->write,
+				(uintptr_t)ksu_sel_write_validatetrans);
+	pr_info("selinux_hide: validatetrans->write hijack ret: %d\n", ret);
+
+bail_out:
+	path_put(&path);
+}
+
 static void ksu_init_hook_transaction_ops_write()
 {
 	struct path path;
@@ -420,6 +495,10 @@ page_ok:
 #else
 	ksu_init_hook_sel_handle_status_ops_open();
 	ksu_init_hook_transaction_ops_write();
+#endif
+
+#ifndef CONFIG_KSU_SUSFS
+	ksu_init_hook_validatetrans_write();
 #endif
 
 	// selinux_setprocattr hook init is on lsm.
