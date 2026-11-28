@@ -88,6 +88,11 @@
 #else
 #define find_kernel_symbol_exact(...) ({ 0x0; })
 #define ksu_lookup_kernel_symbols(...) ({ -ENOSYS; })
+/* Built-in kernels may not have CONFIG_KALLSYMS at all (3.10 devices
+ * often ship with it disabled).  Keep the generic symbol-lookup users
+ * linkable; the few paths that can work without kallsyms resolve the
+ * symbols directly instead (see selinux/rules.c). */
+#define kallsyms_lookup_retry(name, ...) ((uintptr_t)0)
 #endif
 
 #ifdef CONFIG_ARM64

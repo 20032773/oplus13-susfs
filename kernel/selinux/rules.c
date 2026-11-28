@@ -4,6 +4,17 @@
 
 #define ALL NULL
 
+/* Some 3.10/4.4 Android kernels are built with CONFIG_KALLSYMS=n and
+ * CONFIG_MODULES=n.  In that case KSU is part of vmlinux, so the SELinux
+ * policy entry points can be referenced directly even though they are not
+ * EXPORT_SYMBOL()ed.  Only do this for the pre-4.17 signatures. */
+#if !defined(CONFIG_KALLSYMS) && !defined(MODULE) && \
+    LINUX_VERSION_CODE < KERNEL_VERSION(4, 17, 0)
+#define KSU_POLICY_DIRECT_API 1
+#else
+#define KSU_POLICY_DIRECT_API 0
+#endif
+
 #if ((!defined(KSU_COMPAT_USE_SELINUX_STATE)) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
 extern int avc_ss_reset(u32 seqno);
 #else
@@ -149,6 +160,14 @@ static void ksu_resolve_policy_api(void)
 		return;
 
 	ksu_policy_api_resolved = true;
+#if KSU_POLICY_DIRECT_API
+	ksu_read_policy_fn = security_read_policy;
+	ksu_load_policy_fn = security_load_policy;
+	ksu_policydb_read_fn = policydb_read;
+	ksu_policydb_write_fn = policydb_write;
+	ksu_policydb_destroy_fn = policydb_destroy;
+	pr_info("sepolicy: using direct built-in policy API (no kallsyms)\n");
+#else
 	*(void **)&ksu_read_policy_fn =
 		(void *)kallsyms_lookup_retry("security_read_policy");
 	*(void **)&ksu_load_policy_fn =
@@ -166,6 +185,7 @@ static void ksu_resolve_policy_api(void)
 		ksu_policydb_read_fn ? "found" : "missing",
 		ksu_policydb_write_fn ? "found" : "missing",
 		ksu_policydb_destroy_fn ? "found" : "missing");
+#endif
 }
 
 /* Optional COW fast path.  When policy_rwlock and latest_granting are
@@ -189,7 +209,15 @@ static void ksu_resolve_fastpath(void)
 	if (ksu_fastpath.resolved)
 		return;
 
-#if defined(KSU_COMPAT_USE_SELINUX_STATE)
+#if KSU_POLICY_DIRECT_API
+	/* policy_rwlock/latest_granting are still file-static here, and
+	 * without kallsyms there is no way to reach them.  Use the official
+	 * reload path instead; it is still lock-free outside the kernel's
+	 * own policy_rwlock. */
+	ksu_fastpath.resolved = true;
+	pr_info("sepolicy: cow fastpath=disabled (no kallsyms)\n");
+	return;
+#elif defined(KSU_COMPAT_USE_SELINUX_STATE)
 	if (!selinux_state.ss)
 		return;
 	ksu_fastpath.lock = &selinux_state.ss->policy_rwlock;
