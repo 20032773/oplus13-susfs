@@ -295,8 +295,9 @@ KVER=$(make -s -C "$KSRC" kernelversion | tail -n1)
 [[ $KVER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "讀不到內核版本：$KVER"
 log "內核版本：$KVER"
 # 確認 sm8750-modules 的符號連結都接得上
-broken=$(cd "$KSRC" && find . -path ./.git -prune -o -xtype l -print 2>/dev/null | grep -c . || true)
-log "斷掉的符號連結數：$broken"
+broken=$(cd "$KSRC" && find . -path ./.git -prune -o -xtype l -print 2>/dev/null || true)
+log "斷掉的符號連結數：$(printf '%s' "$broken" | grep -c . || true)"
+[ -z "$broken" ] || printf '%s\n' "$broken" | while read -r l; do log "  $l -> $(readlink "$KSRC/$l")"; done
 
 # 用還沒改過的樹產生原版 .config，之後拿來比對設定差異
 gen_config "$KSRC" "$STOCK_OUT"
@@ -448,8 +449,9 @@ def load(p):
     return d
 a, b = load(sys.argv[1]), load(sys.argv[2])
 # 允許變動的選項：元件本身、LTO/AutoFDO、版本字串、TCP 預設、tmpfs xattr、cmdline（rcu-lazy 開關）
+# MODULE_SCMVERSION 依賴 LOCALVERSION_AUTO：只影響編模組時的 modinfo，struct module 的 scmversion 欄位是無條件存在的
 allow = re.compile(r"^(KSU(_.*)?|KPM|BBG(_.*)?|LSM|LTO(_.*)?|HAS_LTO_CLANG|AUTOFDO_CLANG|"
-                   r"LOCALVERSION|LOCALVERSION_AUTO|DEFAULT_BBR|DEFAULT_CUBIC|DEFAULT_TCP_CONG|"
+                   r"LOCALVERSION|LOCALVERSION_AUTO|MODULE_SCMVERSION|DEFAULT_BBR|DEFAULT_CUBIC|DEFAULT_TCP_CONG|"
                    r"TMPFS_XATTR|TMPFS_POSIX_ACL|CMDLINE)$")
 lines, bad = [], []
 for k in sorted(set(a) | set(b)):
