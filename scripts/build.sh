@@ -103,7 +103,24 @@ setup_git_auth() {
 	case "$code" in
 		200) ok "token 可以讀取 $repo" ;;
 		401) die "token 無效或已過期（HTTP 401）：請重建 token 並重設 MIRROR_TOKEN" ;;
-		403|404) die "token 讀不到 $repo（HTTP $code）：建立 token 時 Resource owner 要選你的帳號、Repository access 要勾這個 repo、Contents 要 Read-only" ;;
+		403|404)
+			warn "token 讀不到 $repo（HTTP $code），以下是診斷資訊（不含 token）："
+			local hdr
+			hdr=$(curl -sS -D - -o /dev/null --max-time 30 -H "Authorization: Bearer $GIT_AUTH_TOKEN" https://api.github.com/user || true)
+			printf '%s\n' "$hdr" | grep -iE '^HTTP/|^x-oauth-scopes:|^github-authentication-token-expiration:|^x-accepted-github-permissions:' | sed 's/^/    /'
+			case "$GIT_AUTH_TOKEN" in
+				github_pat_*) echo "    token 類型：fine-grained" ;;
+				ghp_*) echo "    token 類型：classic" ;;
+				*) echo "    token 類型：無法辨識（開頭不是 github_pat_ 或 ghp_，可能貼錯了）" ;;
+			esac
+			echo "    token 看得到的 repo："
+			curl -sS --max-time 30 -H "Authorization: Bearer $GIT_AUTH_TOKEN" \
+				'https://api.github.com/user/repos?per_page=100&affiliation=owner' |
+				python3 -c 'import json,sys
+d=json.load(sys.stdin)
+print("\n".join("      " + r["full_name"] + (" (private)" if r.get("private") else "") for r in d) if isinstance(d, list) and d else "      （沒有）")' || true
+			die "token 讀不到 $repo：Repository access 要勾這個 repo、Contents 要 Read-only"
+			;;
 		*) warn "無法確認 token（HTTP $code），繼續嘗試" ;;
 	esac
 }
