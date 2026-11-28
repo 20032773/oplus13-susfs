@@ -168,6 +168,49 @@ static void ksu_resolve_policy_api(void)
 		ksu_policydb_destroy_fn ? "found" : "missing");
 }
 
+/* Optional COW fast path.  When policy_rwlock and latest_granting are
+ * reachable we can swap the already-parsed private policydb into the live
+ * struct under the write lock instead of doing a full
+ * security_load_policy() reload.  On pre-4.17 both symbols are file-static
+ * and only visible through kallsyms with KALLSYMS_ALL, so this stays
+ * opportunistic and falls back to the official reload path. */
+struct ksu_policy_fastpath {
+	rwlock_t *lock;
+	struct policydb *live;
+	u32 *latest_granting;
+	bool resolved;
+	bool usable;
+};
+
+static struct ksu_policy_fastpath ksu_fastpath;
+
+static void ksu_resolve_fastpath(void)
+{
+	if (ksu_fastpath.resolved)
+		return;
+
+#if defined(KSU_COMPAT_USE_SELINUX_STATE)
+	if (!selinux_state.ss)
+		return;
+	ksu_fastpath.lock = &selinux_state.ss->policy_rwlock;
+	ksu_fastpath.live = &selinux_state.ss->policydb;
+	ksu_fastpath.latest_granting = &selinux_state.ss->latest_granting;
+#else
+	ksu_fastpath.lock = (rwlock_t *)kallsyms_lookup_retry("policy_rwlock");
+	ksu_fastpath.live = (struct policydb *)kallsyms_lookup_retry("policydb");
+	ksu_fastpath.latest_granting = (u32 *)kallsyms_lookup_retry("latest_granting");
+#endif
+	ksu_fastpath.resolved = true;
+	ksu_fastpath.usable = ksu_fastpath.lock && ksu_fastpath.live &&
+			      ksu_fastpath.latest_granting;
+
+	pr_info("sepolicy: cow fastpath=%s (lock=%s db=%s gen=%s)\n",
+		ksu_fastpath.usable ? "enabled" : "disabled",
+		ksu_fastpath.lock ? "found" : "missing",
+		ksu_fastpath.live ? "found" : "missing",
+		ksu_fastpath.latest_granting ? "found" : "missing");
+}
+
 static int ksu_policy_parse(struct policydb *db, void *buf, size_t len)
 {
 	struct policy_file fp;
@@ -195,10 +238,22 @@ static void ksu_policy_destroy(struct policydb *db)
 		ksu_policydb_destroy_fn(db);
 }
 
+static void ksu_policy_free(struct policydb *db)
+{
+	if (!db)
+		return;
+	ksu_policy_destroy(db);
+	kfree(db);
+}
+
 /* Take a copy of the live policy through the kernel's own reader.  It takes
  * policy_rwlock internally and returns a vmalloc_user() buffer, so we do not
- * need to resolve (or even know about) the file-static policy_rwlock. */
-static int ksu_policy_read_live(struct policydb **db_out, size_t *len_out)
+ * need to resolve (or even know about) the file-static policy_rwlock.
+ *
+ * @generation_out is sampled just before the read; the COW swap compares it
+ * under the write lock and aborts if another policy load slipped in. */
+static int ksu_policy_read_live(struct policydb **db_out, size_t *len_out,
+				u32 *generation_out)
 {
 	void *buf = NULL;
 	size_t len = 0;
@@ -209,6 +264,11 @@ static int ksu_policy_read_live(struct policydb **db_out, size_t *len_out)
 	if (!ksu_read_policy_fn || !ksu_policydb_read_fn ||
 	    !ksu_policydb_write_fn || !ksu_policydb_destroy_fn)
 		return -EOPNOTSUPP;
+
+	ksu_resolve_fastpath();
+	if (generation_out)
+		*generation_out = ksu_fastpath.usable ?
+			READ_ONCE(*ksu_fastpath.latest_granting) : 0;
 
 #if defined(KSU_COMPAT_USE_SELINUX_STATE)
 	ret = ksu_read_policy_fn(&selinux_state, &buf, &len);
@@ -398,11 +458,45 @@ static void ksu_policy_refresh_after_kernel_reload(void)
 #endif
 }
 
-/* Hand the finished image to the kernel's policy loader.  It takes
- * policy_rwlock, preserves SID numbers, swaps the SID table/policydb, and
- * performs avc_ss_reset()/policy-load notifications itself. */
+#define KSU_POLICY_INSTALL_FAST 1
+
+/* Atomically replace the live policydb with @db.  All allocations happened in
+ * the private copy, so this only copies the struct and bumps the generation
+ * while holding policy_rwlock for writing.  The old tables are freed after the
+ * lock is dropped.  No CPU pinning, no preempt hack, no stop_machine(). */
+static int ksu_policy_try_fast_swap(struct policydb *db, u32 generation)
+{
+	struct policydb old;
+	unsigned long flags;
+	u32 seq;
+
+	ksu_resolve_fastpath();
+	if (!ksu_fastpath.usable)
+		return -EOPNOTSUPP;
+
+	write_lock_irqsave(ksu_fastpath.lock, flags);
+	if (READ_ONCE(*ksu_fastpath.latest_granting) != generation) {
+		write_unlock_irqrestore(ksu_fastpath.lock, flags);
+		return -EAGAIN;
+	}
+
+	old = *ksu_fastpath.live;
+	*ksu_fastpath.live = *db;
+	seq = generation + 1;
+	WRITE_ONCE(*ksu_fastpath.latest_granting, seq);
+	write_unlock_irqrestore(ksu_fastpath.lock, flags);
+
+	smp_mb();
+	ksu_policy_destroy(&old);
+	reset_avc_cache(seq);
+	return 0;
+}
+
+/* Publish the private policy.  First try the COW swap when the kernel exposes
+ * policy_rwlock; otherwise hand the serialized image to the kernel's own
+ * security_load_policy().  This function owns @db on every path. */
 static int ksu_policy_publish(struct policydb *db, size_t base_len,
-			      size_t growth)
+			      size_t growth, u32 generation)
 {
 	void *buf = NULL;
 	size_t len = 0;
@@ -410,11 +504,38 @@ static int ksu_policy_publish(struct policydb *db, size_t base_len,
 
 	ksu_resolve_policy_api();
 	ret = ksu_policy_serialize(db, base_len, growth, &buf, &len);
-	if (ret)
+	if (ret) {
+		ksu_policy_free(db);
 		return ret;
+	}
+
+	/* security_read_policy() sizes its next buffer from policydb.len.  The
+	 * COW path never goes through security_load_policy(), so set it to the
+	 * exact serialized size here. */
+	db->len = len;
+
+	ret = ksu_policy_try_fast_swap(db, generation);
+	if (!ret) {
+		vfree(buf);
+		/* Inner tables now belong to the live policydb. */
+		kfree(db);
+		pr_info("sepolicy: installed via COW fastpath, seq=%u\n",
+			generation + 1);
+		return KSU_POLICY_INSTALL_FAST;
+	}
+	if (ret != -EOPNOTSUPP) {
+		vfree(buf);
+		ksu_policy_free(db);
+		if (ret == -EAGAIN)
+			pr_warn("sepolicy: live policy changed while patching\n");
+		else
+			pr_err("sepolicy: COW swap failed: %d\n", ret);
+		return ret;
+	}
 
 	if (!ksu_load_policy_fn) {
 		vfree(buf);
+		ksu_policy_free(db);
 		return -EOPNOTSUPP;
 	}
 
@@ -424,6 +545,7 @@ static int ksu_policy_publish(struct policydb *db, size_t base_len,
 	ret = ksu_load_policy_fn(buf, len);
 #endif
 	vfree(buf);
+	ksu_policy_free(db);
 
 	if (ret) {
 		pr_err("sepolicy: security_load_policy failed: %d\n", ret);
@@ -470,13 +592,14 @@ out_unlock:
 #else
 	struct policydb *next;
 	size_t orig_len = 0;
+	u32 generation = 0;
 	int ret;
 
-	/* Build a private copy from the kernel's own policy reader, patch it
-	 * outside any lock, and let security_load_policy() install it.  This
-	 * keeps all locking, SID table rebuilds and AVC resets in the kernel. */
+	/* Build a private copy from the kernel's own policy reader and patch it
+	 * outside any lock.  COW fastpath swaps it in when policy_rwlock is
+	 * reachable; otherwise security_load_policy() installs it. */
 	mutex_lock(&ksu_policy_mutex);
-	ret = ksu_policy_read_live(&next, &orig_len);
+	ret = ksu_policy_read_live(&next, &orig_len, &generation);
 	if (ret) {
 		mutex_unlock(&ksu_policy_mutex);
 		pr_err("sepolicy: cannot read policy: %d\n", ret);
@@ -485,12 +608,13 @@ out_unlock:
 
 	apply_kernelsu_rules_fn(next);
 
-	ret = ksu_policy_publish(next, orig_len, 8U * 1024U * 1024U);
-	if (ret)
+	ret = ksu_policy_publish(next, orig_len, 8U * 1024U * 1024U,
+				 generation);
+	if (ret < 0)
 		pr_err("sepolicy: failed to install policy: %d\n", ret);
+	else if (ret == KSU_POLICY_INSTALL_FAST)
+		pr_info("sepolicy: applied rules through COW fastpath\n");
 
-	ksu_policy_destroy(next);
-	kfree(next);
 	mutex_unlock(&ksu_policy_mutex);
 #endif
 }
@@ -933,6 +1057,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	u8 *payload;
 	struct policydb *next;
 	size_t orig_len = 0;
+	u32 generation = 0;
 	int success_cmd_count = 0;
 	int ret;
 
@@ -955,7 +1080,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		pr_info("SELinux permissive or disabled when handle policy!\n");
 
 	mutex_lock(&ksu_policy_mutex);
-	ret = ksu_policy_read_live(&next, &orig_len);
+	ret = ksu_policy_read_live(&next, &orig_len, &generation);
 	if (ret) {
 		pr_err("sepolicy: cannot read policy: %d\n", ret);
 		goto out_unlock;
@@ -964,20 +1089,19 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 	ret = ksu_apply_sepolicy_batch(next, payload, data_len,
 				       &success_cmd_count);
 	if (ret) {
-		ksu_policy_destroy(next);
-		kfree(next);
+		ksu_policy_free(next);
 		goto out_unlock;
 	}
 
 	ret = ksu_policy_publish(next, orig_len,
-				 (size_t)data_len * 4U + 8U * 1024U * 1024U);
-	ksu_policy_destroy(next);
-	kfree(next);
-
-	if (ret) {
+				 (size_t)data_len * 4U + 8U * 1024U * 1024U,
+				 generation);
+	if (ret < 0) {
 		pr_err("sepolicy: failed to install policy: %d\n", ret);
 		goto out_unlock;
 	}
+	if (ret == KSU_POLICY_INSTALL_FAST)
+		pr_info("sepolicy: batch applied through COW fastpath\n");
 
 	ret = success_cmd_count;
 
