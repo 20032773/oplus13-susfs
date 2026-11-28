@@ -37,6 +37,8 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${AK3_TOOLS_REF:=arm64-tools}"
 : "${MANAGER_UAPI:=6}"
 : "${ENABLE_BBG:=1}"
+: "${COMPONENTS:=1}"                      # 0 = 純內核：不整合三個元件（升級基底後先測這版）
+[ "$COMPONENTS" = 1 ] || ENABLE_BBG=0
 : "${ENABLE_RCU_LAZY:=0}"
 : "${KMI_CHECK:=1}"
 : "${KMI_BASE_REPO:=$LOS_KERNEL_REPO}"
@@ -275,9 +277,13 @@ if [ "$USE_LOCK" = "1" ]; then
 else
 	KERNEL_SHA=$(resolve_ref "$KERNEL_REPO" "$KERNEL_REF")
 	MODULES_SHA=$(resolve_ref "$MODULES_REPO" "$MODULES_REF")
-	C1_SHA=$(resolve_ref "$C1_REPO" "$C1_REF" "$C1_PREFIX")
-	C2_SHA=$(resolve_ref "$C2_REPO" "$C2_REF" "$C2_PREFIX")
-	C3_SHA=$(resolve_ref "$C3_REPO" "$C3_REF")
+	if [ "$COMPONENTS" = 1 ]; then
+		C1_SHA=$(resolve_ref "$C1_REPO" "$C1_REF" "$C1_PREFIX")
+		C2_SHA=$(resolve_ref "$C2_REPO" "$C2_REF" "$C2_PREFIX")
+		C3_SHA=$(resolve_ref "$C3_REPO" "$C3_REF")
+	else
+		C1_REF=none; C2_REF=none; C3_REF=none; C1_SHA=none; C1_MAIN_SHA=none; C2_SHA=none; C3_SHA=none
+	fi
 fi
 if [ -z "$KMI_BASE_REF" ]; then
 	if [ "${KERNEL_REPO%.git}" = "$LOS_KERNEL_REPO" ]; then KMI_BASE_REF=$KERNEL_SHA; else KMI_BASE_REF=lineage-24.0; fi
@@ -305,6 +311,7 @@ log "斷掉的符號連結數：$(printf '%s' "$broken" | grep -c . || true)"
 gen_config "$KSRC" "$STOCK_OUT"
 
 # ======================================================================
+if [ "$COMPONENTS" = 1 ]; then
 step "component1：下載並檢查 UAPI"
 fetch_full "$KSRC/KernelSU" "$C1_REPO" "$C1_PREFIX"
 git -C "$KSRC/KernelSU" checkout -q --detach "$C1_SHA"
@@ -374,6 +381,10 @@ if [ "$ENABLE_BBG" = "1" ]; then
 	(cd "$KSRC" && sh Baseband-guard/setup.sh "$C3_SHA")
 	[ "$(git -C "$KSRC/Baseband-guard" rev-parse HEAD)" = "$C3_SHA" ] || die "component3 的 checkout 被 setup.sh 改掉了"
 fi
+else
+	step "純內核模式：不整合三個元件"
+	C1_EXPECT_VERSION=""; C2_VERSION=""
+fi
 
 # ======================================================================
 step "刪除 protected exports 清單"
@@ -391,7 +402,12 @@ fi
 
 # ======================================================================
 step "產生 .config"
-FRAGS=("$ROOT/configs/op13.config")
+if [ "$COMPONENTS" = 1 ]; then
+	FRAGS=("$ROOT/configs/op13.config")
+else
+	grep -vE '^(# )?CONFIG_(KSU|KPM)' "$ROOT/configs/op13.config" > "$WORK/op13-pure.config"
+	FRAGS=("$WORK/op13-pure.config")
+fi
 [ "$ENABLE_BBG" = "1" ] && FRAGS+=("$ROOT/configs/bbg.config")
 [ "$ENABLE_RCU_LAZY" = "1" ] && FRAGS+=("$ROOT/configs/rcu-lazy.config")
 gen_config "$KSRC" "$KOUT" "${FRAGS[@]}"
@@ -411,10 +427,14 @@ unset_ok() { # unset_ok <選項>：必須是未設定
 want LTO_CLANG_THIN y
 unset_ok LTO_NONE
 want AUTOFDO_CLANG y
-want KSU y
-want KSU_SUSFS y
-unset_ok KSU_SUSFS_ENABLE_LOG
-unset_ok KPM
+if [ "$COMPONENTS" = 1 ]; then
+	want KSU y
+	want KSU_SUSFS y
+	unset_ok KSU_SUSFS_ENABLE_LOG
+	unset_ok KPM
+else
+	unset_ok KSU
+fi
 want HZ 250
 want CFI_CLANG y
 want MODVERSIONS y
@@ -482,6 +502,7 @@ IMAGE="$KOUT/arch/arm64/boot/Image"
 log "Image 大小：$(du -h "$IMAGE" | cut -f1)"
 
 step "檢查編譯紀錄"
+if [ "$COMPONENTS" = 1 ]; then
 c1_ver=$(sed -nE 's/^-- SukiSU(-Nova)? version: ([0-9]+).*/\2/p' "$LOG" | tail -n1)
 [ -n "$c1_ver" ] || die "編譯紀錄裡找不到 component1 版本號"
 case "$c1_ver" in 13000|30000) die "component1 版本號是 $c1_ver（退回預設值，代表讀不到 commit 數）" ;; esac
@@ -497,6 +518,9 @@ log "component2 版本（編譯紀錄）：$c2_log"
 if [ "$ENABLE_BBG" = "1" ]; then
 	grep -q 'Baseband_guard was found in CONFIG_LSM' "$LOG" || die "編譯紀錄沒有 Baseband_guard was found in CONFIG_LSM"
 	ok "component3 已在 CONFIG_LSM 中啟用"
+fi
+else
+	log "純內核模式：略過元件的編譯紀錄檢查"
 fi
 
 step "確認 ThinLTO 與 AutoFDO 有套用"

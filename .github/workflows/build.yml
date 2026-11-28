@@ -7,6 +7,14 @@ on:
         description: "base ref（分支 / tag / commit；可填 /proc/version 的 -g 後面 12 碼）"
         default: "lineage-24.0"
         required: true
+      kernel_repo:
+        description: "base repo（空白 = LOS 官方；填 self = 本專案 repo 的分支）"
+        default: ""
+        required: false
+      components:
+        description: "整合三個元件（關 = 純內核）"
+        type: boolean
+        default: true
       c1_ref:
         description: "component1 ref（鏡像 repo 裡的分支或 commit）"
         default: "builtin"
@@ -54,7 +62,6 @@ permissions:
   contents: write
 
 env:
-  KERNEL_REPO: ${{ vars.KERNEL_REPO }}
   MODULES_REF: ${{ vars.MODULES_REF }}
   C1_REPO: ${{ vars.C1_REPO || format('https://github.com/{0}.git', github.repository) }}
   C1_PREFIX: ${{ vars.C1_PREFIX || 'mirror/c1/' }}
@@ -79,6 +86,7 @@ jobs:
         if: github.event_name == 'schedule'
         env:
           TOKEN: ${{ vars.C1_REPO != '' && secrets.MIRROR_TOKEN || github.token }}
+          KERNEL_REPO: ${{ vars.KERNEL_REPO }}
         run: |
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
@@ -127,6 +135,8 @@ jobs:
       - name: 準備參數
         run: |
           set -euo pipefail
+          # KERNEL_REPO 不放在 workflow 層級的 env，這裡寫進 GITHUB_ENV 才能被手動選項覆蓋
+          echo "KERNEL_REPO=${{ vars.KERNEL_REPO }}" >> "$GITHUB_ENV"
           if [ "${{ github.event_name }}" = "schedule" ]; then
             {
               echo "KERNEL_REF=lineage-24.0"
@@ -138,6 +148,7 @@ jobs:
               echo "USE_LOCK=0"
               echo "ENABLE_BBG=1"
               echo "ENABLE_RCU_LAZY=0"
+              echo "COMPONENTS=1"
             } >> "$GITHUB_ENV"
           else
             {
@@ -150,7 +161,13 @@ jobs:
               echo "USE_LOCK=${{ inputs.use_lock && 1 || 0 }}"
               echo "ENABLE_BBG=${{ inputs.enable_bbg && 1 || 0 }}"
               echo "ENABLE_RCU_LAZY=${{ inputs.enable_rcu_lazy && 1 || 0 }}"
+              echo "COMPONENTS=${{ inputs.components && 1 || 0 }}"
             } >> "$GITHUB_ENV"
+            case "${{ inputs.kernel_repo }}" in
+              "") ;;
+              self) echo "KERNEL_REPO=https://github.com/${{ github.repository }}.git" >> "$GITHUB_ENV" ;;
+              *) echo "KERNEL_REPO=${{ inputs.kernel_repo }}" >> "$GITHUB_ENV" ;;
+            esac
           fi
 
       - name: 清出磁碟空間
