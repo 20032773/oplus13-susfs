@@ -147,6 +147,11 @@ gh run download <run-id> -D out/run-<run-id>
 - 合完 component2 的 namespace.c、stat.c 需要 fuzz（上游多了 MNT_UMOUNT、STATX_ATTR_VERITY），要人工確認。
 - `KERNEL_REPO=<fork> KERNEL_REF=lineage-24.0-lts KMI_CHECK=1 KMI_BASE_REF=lineage-24.0`，KMI 必須一致。
 - 先編一版不加三個元件的純內核給使用者測，再加回去。LOS 自己 merge LTS 後改回直接用 LOS 分支。
+- 進度（2026-11-29）：合併在本機 bare repo `D:\claudeagant\oplus13\lts-merge\kernel.git`（分支 lineage-24.0-lts，完整歷史；用 git merge-tree，不展開工作目錄，因為 Windows 不分大小寫且有 aux.c）。
+  推到本專案 repo 的 `kernel/lineage-24.0-lts` 是只有樹、沒有歷史的快照 commit（完整歷史超過 GitHub 2 GB 推送上限）。編譯：`-f kernel_repo=self -f kernel_ref=kernel/lineage-24.0-lts -f components=false`。
+  實際衝突 36 個：Documentation bindings（保留 LOS 符號連結）、19 個 =m 高通驅動（保留 LOS）、kernel/dma/swiotlb.c（採上游 vaddr 參數，NONLINEAR 呼叫改傳 tlb）。
+  android15-6.6-lts 不保證 KMI：70 CRC 變動、18 移除。scripts/kmi_scan.py 掃 992 個手機模組，只有 __tty_port_tty_hangup 被用到（cdc_acm、usbserial、rfcomm）→ 在 tty_port.c 補回相容匯出（同原型、同 CRC）；
+  其餘 165 個（含新增）列在 configs/kmi-verified.txt，KMI 比對只放行清單內的。LOS 更新模組或換 base 後要重跑 kmi_scan.py。
 ### B. 選用功能（各自開關、預設關、一次只開一個、每項都跑 KMI_CHECK）
 RCU lazy（configs/rcu-lazy.config）、BBRv3（WildKernels/kernel_patches android15-6.6 backport）、
 省電小補丁（WildKernels/kernel_patches/common：avoid_extra_s2idle_wake_attempts、minimise_wakeup_time、add_limitation_scaling_min_freq、

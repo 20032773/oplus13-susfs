@@ -44,6 +44,8 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${KMI_BASE_REPO:=$LOS_KERNEL_REPO}"
 : "${KMI_BASE_REF:=}"                      # 空白：KERNEL_REPO 是 LOS 時用同一個 commit，否則用 lineage-24.0
 : "${KMI_BASE_MODULES_REPO:=$LOS_MODULES_REPO}"
+: "${KMI_VERIFIED:=$ROOT/configs/kmi-verified.txt}"  # 已驗證「手機模組沒有引用」的 KMI 變動符號；設成 none 停用
+[ "$KMI_VERIFIED" = none ] && KMI_VERIFIED=""
 : "${KMI_BASE_MODULES_REF:=}"              # 空白：跟 MODULES_REF 相同
 : "${USE_LOCK:=0}"
 : "${LOCK_FILE:=$ROOT/versions.lock}"
@@ -562,7 +564,7 @@ if [ "$KMI_CHECK" = "1" ]; then
 	step "KMI 比對：vmlinux.symvers"
 	[ -f "$KOUT/vmlinux.symvers" ] || die "找不到 $KOUT/vmlinux.symvers"
 	[ -f "$KMI_OUT/vmlinux.symvers" ] || die "找不到 $KMI_OUT/vmlinux.symvers"
-	python3 - "$KMI_OUT/vmlinux.symvers" "$KOUT/vmlinux.symvers" "$REPORT" <<'PY'
+	python3 - "$KMI_OUT/vmlinux.symvers" "$KOUT/vmlinux.symvers" "$REPORT" "$KMI_VERIFIED" <<'PY'
 import os, re, sys
 def load(p):
     d = {}
@@ -572,6 +574,12 @@ def load(p):
             d[f[1]] = (f[0], f[3], f[4] if len(f) > 4 else "")
     return d
 base, ours, rep = load(sys.argv[1]), load(sys.argv[2]), sys.argv[3]
+verified = set()
+if len(sys.argv) > 4 and os.path.isfile(sys.argv[4]):
+    for line in open(sys.argv[4], encoding="utf-8"):
+        line = line.strip()
+        if line and not line.startswith(("#", "[")):
+            verified.add(line)
 changed = sorted(s for s in base if s in ours and base[s] != ours[s])
 missing = sorted(s for s in base if s not in ours)
 added = sorted(s for s in ours if s not in base)
@@ -582,20 +590,29 @@ with open(os.path.join(rep, "kmi-missing.txt"), "w") as fp:
     fp.writelines(f"{s}\n" for s in missing)
 with open(os.path.join(rep, "kmi-added.txt"), "w") as fp:
     fp.writelines(f"{s}\t{ours[s][0]}\n" for s in added)
-unexpected = [s for s in added if not s.startswith("sukisu_")]
+unexpected = [s for s in added if not s.startswith("sukisu_") and s not in verified]
+bad_changed = [s for s in changed if s not in verified]
+bad_missing = [s for s in missing if s not in verified]
+n_ver = len(changed) - len(bad_changed) + len(missing) - len(bad_missing) + len([s for s in added if s in verified])
 summary = (f"base_symbols={len(base)} ours_symbols={len(ours)} same={len(base)-len(changed)-len(missing)} "
-           f"crc_changed={len(changed)} missing={len(missing)} added={len(added)} added_unexpected={len(unexpected)}")
+           f"crc_changed={len(changed)} missing={len(missing)} added={len(added)} added_unexpected={len(unexpected)} "
+           f"verified_unused={n_ver} crc_changed_unverified={len(bad_changed)} missing_unverified={len(bad_missing)}")
 open(os.path.join(rep, "kmi-summary.txt"), "w").write(summary + "\n")
 print(summary)
-for s in changed[:50]: print("  CRC 變動：" + s)
-for s in missing[:50]: print("  缺少：" + s)
-for s in added: print("  新增：" + s)
-if changed or missing:
-    print("[x] KMI 不一致：有符號 CRC 變動或不見了", file=sys.stderr); sys.exit(1)
+for s in bad_changed: print("  CRC 變動（未驗證）：" + s)
+for s in bad_missing: print("  缺少（未驗證）：" + s)
+for s in unexpected: print("  新增（未驗證）：" + s)
+if n_ver:
+    print(f"  已驗證清單放行 {n_ver} 個（手機上的模組都沒有引用，見 configs/kmi-verified.txt）")
+for s in added:
+    if s.startswith("sukisu_"): print("  新增：" + s)
+if bad_changed or bad_missing:
+    print("[x] KMI 不一致：有不在已驗證清單裡的符號 CRC 變動或不見了", file=sys.stderr); sys.exit(1)
 if unexpected:
     print("[x] 有預期外的新增符號：" + " ".join(unexpected), file=sys.stderr); sys.exit(1)
 PY
 	KMI_RESULT="pass $(cat "$REPORT/kmi-summary.txt")"
+	grep -q 'verified_unused=0 ' "$REPORT/kmi-summary.txt" || warn "KMI 有變動，但都在已驗證清單內（手機模組未引用）"
 	ok "KMI 一致"
 fi
 
