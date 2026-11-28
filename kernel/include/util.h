@@ -147,4 +147,15 @@ static inline struct file *ksu_filp_open_nonotify(const char *path, int flags)
 	return f;
 }
 
+/*
+ * avc_has_perm() carried a struct selinux_state argument from 4.17 until 6.4.
+ * KSU_COMPAT_HAS_SELINUX_STATE is probed from the target kernel's security.h,
+ * so vendor trees that kept the state struct keep the old signature as well.
+ */
+#if defined(KSU_COMPAT_HAS_SELINUX_STATE)
+#define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)
+#else
+#define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)
+#endif
+
 #endif // __KSU_H_UTIL
