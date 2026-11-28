@@ -173,6 +173,9 @@
 #include "feature/selinux_hide_arm64.c"
 #endif
 #include "feature/selinux_hide.c"
+#ifdef CONFIG_KSU_SUSFS
+#include "feature/selinux_hide_susfs.c"
+#endif
 #include "feature/shell_su_adb_only.c"
 #include "feature/sucompat.c"
 #include "feature/sulog.c"

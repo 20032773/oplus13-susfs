@@ -18,6 +18,9 @@
 
 void ksu_selinux_hide_init();
 void ksu_selinux_hide_exit();
+#ifdef CONFIG_KSU_SUSFS
+void ksu_susfs_selinux_hide_init(void);
+#endif
 
 static int sepol_expected_argc(u32 cmd);
 
@@ -229,6 +232,13 @@ enum ksu_hide_query_mode {
 	KSU_HIDE_QUERY_ACCESS,
 	KSU_HIDE_QUERY_PAIR,
 	KSU_HIDE_QUERY_TRANS,
+	/*
+	 * Full label scan for the transaction_ops write wrapper.  Unlike
+	 * KSU_HIDE_QUERY_LABEL it is never downgraded to the first whitespace
+	 * token by CONFIG_KSU_SUSFS, because SUSFS parses the whole context
+	 * string up to its first NUL.
+	 */
+	KSU_HIDE_QUERY_LABEL_STRICT,
 };
 
 struct ksu_hide_token {
@@ -406,6 +416,17 @@ static __always_inline bool ksu_hide_filter(const char *str, size_t limit,
 
 	if (!str || !limit)
 		return false;
+
+	if (mode == KSU_HIDE_QUERY_LABEL_STRICT) {
+		struct ksu_hide_token whole = {
+			.start = str,
+			.len = strnlen(str, limit),
+		};
+
+		if (!whole.len)
+			return false;
+		return ksu_hide_type_filter(&whole, poison);
+	}
 
 #ifdef CONFIG_KSU_SUSFS
 	/*

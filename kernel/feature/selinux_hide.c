@@ -140,7 +140,8 @@ static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const ch
 		goto skip_destroy;
 
 	if (!strcmp(name, "context"))
-		mode = KSU_HIDE_QUERY_LABEL;
+		/* Full label before the first NUL; SUSFS replaces this handler. */
+		mode = KSU_HIDE_QUERY_LABEL_STRICT;
 	else if (!strcmp(name, "access"))
 		mode = KSU_HIDE_QUERY_ACCESS;
 	else if (!strcmp(name, "create") || !strcmp(name, "relabel") ||
@@ -182,9 +183,10 @@ static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const ch
 	}
 
 	/*
-	 * Keep the cached policy epoch stable for non-hidden access queries too.
-	 * The fake status page reports policyload=1, so a stock seqno other than
-	 * one would disagree with it on the policyload/seqno probe.
+	 * Keep the cached policy epoch at the initial reload value for non-hidden
+	 * access queries too.  DirtySepolicy compares access.seqno with the legacy
+	 * initial status counters; a real non-initial epoch (avdSeqNo=5) makes the
+	 * fake status page look inconsistent.
 	 */
 	if (ret > 0 && mode == KSU_HIDE_QUERY_ACCESS) {
 		struct simple_transaction_argresp *ar = file->private_data;
@@ -366,9 +368,10 @@ static int ksu_prepare_fake_status_page()
 
 #ifdef CONFIG_KSU_SUSFS
 /*
- * The SUSFS kernel patch handles /sys/fs/selinux/{status,context,access}
- * and selinux_setprocattr() in the kernel source when
- * ksu_selinux_hide_running is set. It needs these exact symbols.
+ * SUSFS owns /status, /context, /access and selinux_setprocattr() in
+ * security/selinux.  KSU does not edit those sources: when
+ * ksu_selinux_hide_running is set, selinux_hide_susfs.c installs a runtime
+ * transaction_ops.write wrapper and a /validatetrans write wrapper.
  *
  * fake_status_initialize_key ABI by version (3.4 - 5.4 ARM64):
  *   >= 4.3 : extern struct static_key_false fake_status_initialize_key;
@@ -499,7 +502,11 @@ try_again:
 page_ok:
 #if defined(KSU_HAS_ARM64_SELINUX_HIDE)
 #ifdef CONFIG_KSU_SUSFS
-	// the kernel patch serves fake_status itself, no fops hijack needed
+	/*
+	 * SUSFS still owns fake status.  Reattach the runtime selinuxfs
+	 * transaction hook: SUSFS replaces write_op[], not transaction_ops.write,
+	 * so this wrapper sees every request before SUSFS' copied handlers.
+	 */
 	initialize_fake_status();
 	if (fake_status) {
 		if (ksu_fake_status_init_pending())
@@ -509,6 +516,7 @@ page_ok:
 	} else {
 		pr_warn("selinux_hide: fake status not ready, SUSFS status spoof disabled\n");
 	}
+	ksu_susfs_selinux_hide_init();
 #else
 	init_arm64_selinux_hide();
 #endif
