@@ -31,67 +31,6 @@ static void reset_avc_cache(u32 seqno)
 #endif
 }
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
-
-#if defined(KSU_COMPAT_USE_SELINUX_STATE)
-static struct policydb *get_policydb(void) { return &selinux_state.ss->policydb; }
-static rwlock_t *get_policy_rwlock(void) { return &selinux_state.ss->policy_rwlock; }
-static u32 get_latest_granting_inc(void)
-{
-	selinux_state.ss->latest_granting++;
-	return selinux_state.ss->latest_granting;
-}
-#else /* ! KSU_COMPAT_USE_SELINUX_STATE */
-static struct policydb *get_policydb(void) { return &policydb; }
-static rwlock_t *get_policy_rwlock(void)
-{
-	extern rwlock_t policy_rwlock __weak;
-	return &policy_rwlock;
-}
-static u32 get_latest_granting_inc(void)
-{
-	extern u32 latest_granting __weak;
-	if (!&latest_granting)
-		return 0;	
-	latest_granting++;
-	return latest_granting;
-}
-#endif /* ! KSU_COMPAT_USE_SELINUX_STATE */
-
-// override if kallsyms_all
-#if !defined(KSU_COMPAT_USE_SELINUX_STATE) && defined(CONFIG_KALLSYMS_ALL)
-static noinline rwlock_t *ksym_get_policy_rwlock(void)
-{
-	static bool initialized = false;
-	static rwlock_t *lock = nullptr;
-	if (!initialized) {
-		lock = (rwlock_t *)kallsyms_lookup_name("policy_rwlock");
-		initialized = true;
-	}
-
-	return lock;
-}
-#define get_policy_rwlock ksym_get_policy_rwlock
-
-static noinline u32 ksym_get_latest_granting_inc(void)
-{
-	static bool initialized = false;
-	static u32 *granting = nullptr;
-	if (!initialized) {
-		granting = (u32 *)kallsyms_lookup_name("latest_granting");
-		initialized = true;
-	}
-
-	if (!granting)
-		return 0;
-
-	(*granting)++;
-	return *granting;
-}
-#define get_latest_granting_inc ksym_get_latest_granting_inc
-#endif
-
-#endif // < 5.10
 
 static int apply_kernelsu_rules_fn(void *ptr)
 {
@@ -180,16 +119,335 @@ static int apply_kernelsu_rules_fn(void *ptr)
 	return 0;
 }
 
-void apply_kernelsu_rules()
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
+
+
+#if defined(KSU_COMPAT_USE_SELINUX_STATE)
+typedef int (*ksu_read_policy_fn_t)(struct selinux_state *state, void **data,
+				    size_t *len);
+typedef int (*ksu_load_policy_fn_t)(struct selinux_state *state, void *data,
+				    size_t len);
+#else
+typedef int (*ksu_read_policy_fn_t)(void **data, size_t *len);
+typedef int (*ksu_load_policy_fn_t)(void *data, size_t len);
+#endif
+typedef int (*ksu_policydb_read_fn_t)(struct policydb *db, void *fp);
+typedef int (*ksu_policydb_write_fn_t)(struct policydb *db, void *fp);
+typedef void (*ksu_policydb_destroy_fn_t)(struct policydb *db);
+
+static ksu_read_policy_fn_t ksu_read_policy_fn;
+static ksu_load_policy_fn_t ksu_load_policy_fn;
+static ksu_policydb_read_fn_t ksu_policydb_read_fn;
+static ksu_policydb_write_fn_t ksu_policydb_write_fn;
+static ksu_policydb_destroy_fn_t ksu_policydb_destroy_fn;
+static bool ksu_policy_api_resolved;
+static DEFINE_MUTEX(ksu_policy_mutex);
+
+static void ksu_resolve_policy_api(void)
 {
+	if (ksu_policy_api_resolved)
+		return;
+
+	ksu_policy_api_resolved = true;
+	*(void **)&ksu_read_policy_fn =
+		(void *)kallsyms_lookup_retry("security_read_policy");
+	*(void **)&ksu_load_policy_fn =
+		(void *)kallsyms_lookup_retry("security_load_policy");
+	*(void **)&ksu_policydb_read_fn =
+		(void *)kallsyms_lookup_retry("policydb_read");
+	*(void **)&ksu_policydb_write_fn =
+		(void *)kallsyms_lookup_retry("policydb_write");
+	*(void **)&ksu_policydb_destroy_fn =
+		(void *)kallsyms_lookup_retry("policydb_destroy");
+
+	pr_info("sepolicy: read=%s load=%s read_db=%s write_db=%s destroy_db=%s\n",
+		ksu_read_policy_fn ? "found" : "missing",
+		ksu_load_policy_fn ? "found" : "missing",
+		ksu_policydb_read_fn ? "found" : "missing",
+		ksu_policydb_write_fn ? "found" : "missing",
+		ksu_policydb_destroy_fn ? "found" : "missing");
+}
+
+static int ksu_policy_parse(struct policydb *db, void *buf, size_t len)
+{
+	struct policy_file fp;
+	int ret;
+
+	if (!ksu_policydb_read_fn)
+		return -EOPNOTSUPP;
+
+	fp.data = buf;
+	fp.len = len;
+
+	ret = ksu_policydb_read_fn(db, &fp);
+	if (ret)
+		return ret;
+
+	/* policydb_read() does not record the image size; keep it so the next
+	 * write can size its buffer from it. */
+	db->len = len;
+	return 0;
+}
+
+static void ksu_policy_destroy(struct policydb *db)
+{
+	if (db && ksu_policydb_destroy_fn)
+		ksu_policydb_destroy_fn(db);
+}
+
+/* Take a copy of the live policy through the kernel's own reader.  It takes
+ * policy_rwlock internally and returns a vmalloc_user() buffer, so we do not
+ * need to resolve (or even know about) the file-static policy_rwlock. */
+static int ksu_policy_read_live(struct policydb **db_out, size_t *len_out)
+{
+	void *buf = NULL;
+	size_t len = 0;
 	struct policydb *db;
+	int ret;
+
+	ksu_resolve_policy_api();
+	if (!ksu_read_policy_fn || !ksu_policydb_read_fn ||
+	    !ksu_policydb_write_fn || !ksu_policydb_destroy_fn)
+		return -EOPNOTSUPP;
+
+#if defined(KSU_COMPAT_USE_SELINUX_STATE)
+	ret = ksu_read_policy_fn(&selinux_state, &buf, &len);
+#else
+	ret = ksu_read_policy_fn(&buf, &len);
+#endif
+	if (ret) {
+		pr_err("sepolicy: security_read_policy failed: %d\n", ret);
+		vfree(buf);
+		return ret;
+	}
+
+	if (!buf || !len) {
+		vfree(buf);
+		return -EINVAL;
+	}
+
+	db = kzalloc(sizeof(*db), GFP_KERNEL);
+	if (!db) {
+		vfree(buf);
+		return -ENOMEM;
+	}
+
+	ret = ksu_policy_parse(db, buf, len);
+	vfree(buf);
+	if (ret) {
+		pr_err("sepolicy: failed to parse live policy: %d\n", ret);
+		kfree(db);
+		return ret;
+	}
+
+	*db_out = db;
+	*len_out = len;
+	return 0;
+}
+
+#define KSU_POLICY_MAX_IMAGE (32U * 1024U * 1024U)
+
+#ifdef KSU_COMPAT_POLICY_WRITE_BOUNDS
+#define KSU_POLICY_OVERFLOW_GUARD 0U
+#else
+/* 3.10/4.4 put_entry() has no fp->len check: an undersized write goes past
+ * the buffer before returning.  Keep a tail so the first attempt can be
+ * detected and retried without corrupting anything. */
+#define KSU_POLICY_OVERFLOW_GUARD (16U * 1024U * 1024U)
+#endif
+
+static void ksu_policy_fixup_config(struct policydb *db, void *data, size_t len)
+{
+#if defined(POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE) || defined(POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH)
+	/* magic(4) + string-len(4) + string(8) + policyvers(4) */
+	static const size_t config_off = 20;
+	u32 *config;
+
+	if (len < config_off + sizeof(u32))
+		return;
+
+	config = (u32 *)((char *)data + config_off);
+#ifdef POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE
+	if (db->android_netlink_route)
+		*config |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;
+#endif
+#ifdef POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH
+	if (db->android_netlink_getneigh)
+		*config |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;
+#endif
+#else
+	(void)db;
+	(void)data;
+	(void)len;
+#endif
+}
+
+static int ksu_policy_write_to(struct policydb *db, void *buf, size_t cap,
+			       size_t *used_len, size_t *overflow)
+{
+	struct policy_file fp;
+	int ret;
+
+	fp.data = buf;
+	fp.len = cap;
+	*overflow = 0;
+
+	if (!ksu_policydb_write_fn)
+		return -EOPNOTSUPP;
+
+	ret = ksu_policydb_write_fn(db, &fp);
+	if (ret) {
+#ifdef KSU_COMPAT_POLICY_WRITE_BOUNDS
+		/* put_entry() rejects the write when the buffer is too small.
+		 * Treat that as a size failure and let the caller retry with a
+		 * larger buffer. */
+		if (ret == -EINVAL)
+			return -EOVERFLOW;
+#endif
+		return ret;
+	}
+
+	/* Only kernels without the put_entry() bounds check get here with an
+	 * overflowed buffer; fp.len has wrapped to a huge value. */
+	if (fp.len > cap) {
+		*overflow = (size_t)0 - fp.len;
+		return -EOVERFLOW;
+	}
+
+	*used_len = cap - fp.len;
+	ksu_policy_fixup_config(db, buf, *used_len);
+	return 0;
+}
+
+/* Serialize @db into a fresh vmalloc buffer.  @base_len is the size of the
+ * policy the db was parsed from, @growth is an upper estimate for the rules
+ * just added.  On kernels with put_entry() bounds checking a too-small
+ * buffer is detected and retried; on 3.10/4.4 the guard tail absorbs the
+ * first overflow and fp.len tells us the exact required size. */
+static int ksu_policy_serialize(struct policydb *db, size_t base_len,
+				size_t growth, void **buf_out, size_t *len_out)
+{
+	size_t cap;
+	int attempt;
+	int ret;
+
+	ksu_resolve_policy_api();
+	if (!base_len)
+		base_len = db->len;
+	if (!base_len)
+		return -EINVAL;
+
+	cap = base_len + growth + (1U * 1024U * 1024U);
+	if (cap < base_len)
+		return -EOVERFLOW;
+
+	for (attempt = 0; attempt < 5; attempt++) {
+		void *buf;
+		size_t used = 0;
+		size_t overflow = 0;
+		size_t alloc;
+
+		if (cap > KSU_POLICY_MAX_IMAGE)
+			cap = KSU_POLICY_MAX_IMAGE;
+
+		alloc = cap + KSU_POLICY_OVERFLOW_GUARD;
+		if (alloc < cap)
+			return -EOVERFLOW;
+
+		buf = vmalloc(alloc);
+		if (!buf)
+			return -ENOMEM;
+
+		ret = ksu_policy_write_to(db, buf, cap, &used, &overflow);
+		if (!ret) {
+			*buf_out = buf;
+			*len_out = used;
+			return 0;
+		}
+
+		vfree(buf);
+		if (ret != -EOVERFLOW)
+			return ret;
+
+		if (overflow) {
+			size_t needed = cap + overflow;
+
+			/* Do not retry a size beyond our hard limit.  The
+			 * overflow write stayed inside the guard tail. */
+			if (needed > KSU_POLICY_MAX_IMAGE)
+				return -EOVERFLOW;
+			cap = needed + (1U * 1024U * 1024U);
+		} else {
+			if (cap >= KSU_POLICY_MAX_IMAGE)
+				return -EOVERFLOW;
+			cap *= 2;
+		}
+	}
+
+	pr_err("sepolicy: couldn't serialize policy within %u bytes\n",
+	       KSU_POLICY_MAX_IMAGE);
+	return -EOVERFLOW;
+}
+
+static void ksu_policy_refresh_after_kernel_reload(void)
+{
+#ifdef CONFIG_KSU_SUSFS
+	/* security_load_policy() already reset the AVC and bumped the
+	 * generation; only the cached SIDs need refreshing here. */
+	susfs_set_batch_sid();
+#endif
+}
+
+/* Hand the finished image to the kernel's policy loader.  It takes
+ * policy_rwlock, preserves SID numbers, swaps the SID table/policydb, and
+ * performs avc_ss_reset()/policy-load notifications itself. */
+static int ksu_policy_publish(struct policydb *db, size_t base_len,
+			      size_t growth)
+{
+	void *buf = NULL;
+	size_t len = 0;
+	int ret;
+
+	ksu_resolve_policy_api();
+	ret = ksu_policy_serialize(db, base_len, growth, &buf, &len);
+	if (ret)
+		return ret;
+
+	if (!ksu_load_policy_fn) {
+		vfree(buf);
+		return -EOPNOTSUPP;
+	}
+
+#if defined(KSU_COMPAT_USE_SELINUX_STATE)
+	ret = ksu_load_policy_fn(&selinux_state, buf, len);
+#else
+	ret = ksu_load_policy_fn(buf, len);
+#endif
+	vfree(buf);
+
+	if (ret) {
+		pr_err("sepolicy: security_load_policy failed: %d\n", ret);
+		return ret;
+	}
+
+	ksu_policy_refresh_after_kernel_reload();
+	return 0;
+}
+
+#endif // < 5.10
+
+void apply_kernelsu_rules(void)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+	struct policydb *db;
+	struct selinux_policy *pol, *old_pol;
+#endif
 
 	if (!getenforce()) {
 		pr_info("SELinux permissive or disabled, apply rules!\n");
 	}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
-	struct selinux_policy *pol, *old_pol;
 	mutex_lock(&selinux_state.policy_mutex);
 	old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
 	pol = ksu_dup_sepolicy(old_pol);
@@ -210,42 +468,35 @@ void apply_kernelsu_rules()
 out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
 #else
+	struct policydb *next;
+	size_t orig_len = 0;
+	int ret;
 
-	db = get_policydb();
+	/* Build a private copy from the kernel's own policy reader, patch it
+	 * outside any lock, and let security_load_policy() install it.  This
+	 * keeps all locking, SID table rebuilds and AVC resets in the kernel. */
+	mutex_lock(&ksu_policy_mutex);
+	ret = ksu_policy_read_live(&next, &orig_len);
+	if (ret) {
+		mutex_unlock(&ksu_policy_mutex);
+		pr_err("sepolicy: cannot read policy: %d\n", ret);
+		return;
+	}
 
-	rwlock_t *lock = get_policy_rwlock();
-	if (!lock)
-		goto do_stop_machine;
+	apply_kernelsu_rules_fn(next);
 
-	/*
-	 * HACK: write_lock() is held with preempt enabled. DO NOT let the
-	 * task be migrated to any other CPU than the current CPU. And since
-	 * set_cpus_allowed_ptr() can sleep, use raw_smp_processor_id() to get
-	 * current CPU and bypass preemption checks.
-	 */
-	pr_info("%s: type: policy_rwlock \n", __func__);
-	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-	write_lock(lock);
-	preempt_enable();
+	ret = ksu_policy_publish(next, orig_len, 8U * 1024U * 1024U);
+	if (ret)
+		pr_err("sepolicy: failed to install policy: %d\n", ret);
 
-	apply_kernelsu_rules_fn((void *)db);
-
-	preempt_disable();
-	write_unlock(lock);
-	set_cpus_allowed_ptr(current, cpu_online_mask);
-	goto out_flush;
-
-do_stop_machine:
-	pr_info("%s: type: stop_machine()\n", __func__);
-	stop_machine(apply_kernelsu_rules_fn, (void *)db, NULL);
-
-out_flush:
-	smp_mb();
-	reset_avc_cache(get_latest_granting_inc());
+	ksu_policy_destroy(next);
+	kfree(next);
+	mutex_unlock(&ksu_policy_mutex);
 #endif
 }
 
 #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
+#define KSU_SEPOLICY_MAX_COMMANDS 65536U
 #define KSU_SEPOLICY_MAX_ARGS 5
 
 struct sepol_data {
@@ -617,23 +868,13 @@ out_free:
 }
 #else
 
-struct handle_sepolicy_args {
-	void *ctx_success_cmd_count;
-	void *ctx_payload;
-	u64 ctx_data_len;
-};
-
-static int handle_sepolicy_fn(void *data)
+static int ksu_apply_sepolicy_batch(struct policydb *db, const u8 *payload,
+				    u64 data_len, int *success_cmd_count)
 {
 	struct sepol_batch_cursor cursor;
 	int ret = 0;
+	int success = 0;
 	u32 cmd_index = 0;
-	int success_cmd_count = 0;
-
-	struct policydb *db = get_policydb();
-	struct handle_sepolicy_args *ctx = (struct handle_sepolicy_args *)data;
-	u8 *payload = (u8 *)ctx->ctx_payload;
-	u64 data_len = ctx->ctx_data_len;
 
 	cursor.cur = payload;
 	cursor.end = payload + (size_t)data_len;
@@ -644,52 +885,59 @@ static int handle_sepolicy_fn(void *data)
 		int expected_argc;
 		u32 arg_index;
 
+		if (cmd_index >= KSU_SEPOLICY_MAX_COMMANDS) {
+			pr_err("sepol: batch exceeds %u commands.\n",
+			       KSU_SEPOLICY_MAX_COMMANDS);
+			return -E2BIG;
+		}
+
 		ret = sepol_read_cmd_header(&cursor, &header);
 		if (ret < 0) {
 			pr_err("sepol: failed to read cmd header #%u.\n", cmd_index);
-			goto out;
+			return ret;
 		}
 
 		expected_argc = sepol_expected_argc(header.cmd);
 		if (expected_argc < 0 || expected_argc > KSU_SEPOLICY_MAX_ARGS) {
-			ret = -EINVAL;
 			pr_err("sepol: invalid cmd header #%u.\n", cmd_index);
-			goto out;
+			return -EINVAL;
 		}
 
 		for (arg_index = 0; arg_index < (u32)expected_argc; arg_index++) {
 			ret = sepol_read_string(&cursor, &args[arg_index]);
 			if (ret < 0) {
-				pr_err("sepol: failed to read cmd #%u arg #%u.\n", cmd_index, arg_index);
-				goto out;
+				pr_err("sepol: failed to read cmd #%u arg #%u.\n",
+				       cmd_index, arg_index);
+				return ret;
 			}
 		}
 
 		ret = apply_one_sepolicy_cmd(db, &header, args);
-		if (ret < 0)
-			pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
-		else {
-			pr_info("sepol: cmd #%u success, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
-			success_cmd_count++;
+		if (ret < 0) {
+			pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n",
+			       cmd_index, header.cmd, header.subcmd);
+		} else {
+			success++;
 			ksu_add_shit_to_list(header.cmd, args);
 		}
 
 		cmd_index++;
 	}
 
-out:
-	*(int *)(ctx->ctx_success_cmd_count) = success_cmd_count;
-	return ret;
+	*success_cmd_count = success;
+	return 0;
 }
 
 int handle_sepolicy(void __user *user_data, u64 data_len)
 {
 	u8 *payload;
-	int ret = 0;
+	struct policydb *next;
+	size_t orig_len = 0;
 	int success_cmd_count = 0;
+	int ret;
 
 	if (!user_data || !data_len)
-    		return -EINVAL;
+		return -EINVAL;
 
 	if (data_len > KSU_SEPOLICY_MAX_BATCH_SIZE)
 		return -E2BIG;
@@ -703,45 +951,40 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
 		goto out_free;
 	}
 
-	if (!getenforce()) {
+	if (!getenforce())
 		pr_info("SELinux permissive or disabled when handle policy!\n");
+
+	mutex_lock(&ksu_policy_mutex);
+	ret = ksu_policy_read_live(&next, &orig_len);
+	if (ret) {
+		pr_err("sepolicy: cannot read policy: %d\n", ret);
+		goto out_unlock;
 	}
 
-	struct handle_sepolicy_args ctx = { 0 };
-	ctx.ctx_success_cmd_count = (void *)&success_cmd_count;
-	ctx.ctx_payload = (void *)payload;
-	ctx.ctx_data_len = (u64)data_len;
+	ret = ksu_apply_sepolicy_batch(next, payload, data_len,
+				       &success_cmd_count);
+	if (ret) {
+		ksu_policy_destroy(next);
+		kfree(next);
+		goto out_unlock;
+	}
 
-	// HACK: lock is held with preempt enabled!
-	rwlock_t *lock = get_policy_rwlock();
-	if (!lock)
-		goto do_stop_machine;
+	ret = ksu_policy_publish(next, orig_len,
+				 (size_t)data_len * 4U + 8U * 1024U * 1024U);
+	ksu_policy_destroy(next);
+	kfree(next);
 
-	set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-	write_lock(lock);
-	preempt_enable();
+	if (ret) {
+		pr_err("sepolicy: failed to install policy: %d\n", ret);
+		goto out_unlock;
+	}
 
-	ret = handle_sepolicy_fn((void *)&ctx);
-
-	preempt_disable();
-	write_unlock(lock);
-	set_cpus_allowed_ptr(current, cpu_online_mask);
-	goto out_done;
-
-do_stop_machine:
-	ret = stop_machine(handle_sepolicy_fn, (void *)&ctx, NULL);
-
-out_done:
-	if (ret)
-		goto out_free;
-
-	smp_mb();
-	reset_avc_cache(get_latest_granting_inc());
 	ret = success_cmd_count;
 
+out_unlock:
+	mutex_unlock(&ksu_policy_mutex);
 out_free:
 	kvfree(payload);
-
 	return ret;
 }
 #endif

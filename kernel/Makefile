@@ -108,6 +108,13 @@ ifeq ($(shell grep -q "struct selinux_state " $(srctree)/security/selinux/includ
 CFLAGS_ksu.o += -DKSU_COMPAT_HAS_SELINUX_STATE
 endif
 
+# 3.10/4.4 put_entry() copies without checking fp->len; 4.14+ rejects an
+# undersized buffer.  The legacy serializer uses this to choose between a
+# retry-only path and a guarded first attempt.
+ifeq ($(shell grep -q "if (len > fp->len)" $(srctree)/security/selinux/ss/policydb.h 2>/dev/null; echo $$?),0)
+CFLAGS_ksu.o += -DKSU_COMPAT_POLICY_WRITE_BOUNDS
+endif
+
 # UL, look for iterate_dir on ‎fs/readdir.c
 ifeq ($(shell grep -q "^int iterate_dir" $(srctree)/fs/readdir.c 2>/dev/null; echo $$?),0)
 $(info -- KernelSU/compat: iterate_dir found!)
