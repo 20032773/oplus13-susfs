@@ -1,0 +1,240 @@
+name: minatooplus13
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: "base ref（分支 / tag / commit；可填 /proc/version 的 -g 後面 12 碼）"
+        default: "lineage-24.0"
+        required: true
+      c1_ref:
+        description: "component1 ref（鏡像 repo 裡的分支或 commit）"
+        default: "builtin"
+        required: true
+      c2_ref:
+        description: "component2 ref"
+        default: "gki-android15-6.6"
+        required: true
+      c3_ref:
+        description: "component3 ref"
+        default: "main"
+        required: true
+      kmi_check:
+        description: "KMI 比對"
+        type: boolean
+        default: true
+      kmi_base_ref:
+        description: "KMI 比對用的原版 ref（空白 = 自動）"
+        default: ""
+        required: false
+      use_lock:
+        description: "使用 versions.lock（忽略上面的 ref）"
+        type: boolean
+        default: false
+      enable_bbg:
+        description: "啟用 component3"
+        type: boolean
+        default: true
+      enable_rcu_lazy:
+        description: "RCU lazy（實驗）"
+        type: boolean
+        default: false
+      create_release:
+        description: "建立私人 Release"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 19 * * *" # 每天台灣時間 03:17
+
+concurrency:
+  group: minatooplus13-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  KERNEL_REPO: ${{ vars.KERNEL_REPO }}
+  MODULES_REF: ${{ vars.MODULES_REF }}
+  C1_REPO: ${{ vars.C1_REPO || format('https://github.com/{0}/minatooplus13-c1.git', github.repository_owner) }}
+  C2_REPO: ${{ vars.C2_REPO }}
+  KMI_BASE_REPO: ${{ vars.KMI_BASE_REPO }}
+  MANAGER_UAPI: ${{ vars.MANAGER_UAPI }}
+  KBUILD_BUILD_USER: ${{ vars.KBUILD_BUILD_USER }}
+  KBUILD_BUILD_HOST: ${{ vars.KBUILD_BUILD_HOST }}
+  BUILD_TZ: ${{ vars.BUILD_TZ }}
+
+jobs:
+  check:
+    name: 檢查來源更新
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+      key: ${{ steps.refs.outputs.key }}
+    steps:
+      - name: 讀取最新 commit
+        id: refs
+        if: github.event_name == 'schedule'
+        env:
+          TOKEN: ${{ secrets.MIRROR_TOKEN }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          auth=()
+          if [ -n "$TOKEN" ]; then
+            auth=(-c "http.https://github.com/${{ github.repository_owner }}/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)")
+          fi
+          base=$(git ls-remote "${KERNEL_REPO:-https://github.com/LineageOS/android_kernel_oneplus_sm8750}" refs/heads/lineage-24.0 | cut -f1)
+          c1=$(git "${auth[@]}" ls-remote "$C1_REPO" refs/heads/builtin | cut -f1)
+          c2=$(git "${auth[@]}" ls-remote "${C2_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}" refs/heads/gki-android15-6.6 | cut -f1)
+          [ -n "$base" ] && [ -n "$c1" ] && [ -n "$c2" ] || { echo "讀不到某個來源的 commit"; exit 1; }
+          echo "base=$base component1=$c1 component2=$c2"
+          echo "key=seen-$(printf '%s %s %s' "$base" "$c1" "$c2" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
+
+      - name: 查詢是否已編過
+        id: seen
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: .seen
+          key: ${{ steps.refs.outputs.key }}
+          lookup-only: true
+
+      - name: 決定是否編譯
+        id: decide
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ steps.seen.outputs.cache-hit }}" = "true" ]; then
+            echo "同一組 commit 已經編過，略過"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: 編譯
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: 取出專案
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 準備參數
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            {
+              echo "KERNEL_REF=lineage-24.0"
+              echo "C1_REF=builtin"
+              echo "C2_REF=gki-android15-6.6"
+              echo "C3_REF=main"
+              echo "KMI_CHECK=1"
+              echo "KMI_BASE_REF="
+              echo "USE_LOCK=0"
+              echo "ENABLE_BBG=1"
+              echo "ENABLE_RCU_LAZY=0"
+            } >> "$GITHUB_ENV"
+          else
+            {
+              echo "KERNEL_REF=${{ inputs.kernel_ref }}"
+              echo "C1_REF=${{ inputs.c1_ref }}"
+              echo "C2_REF=${{ inputs.c2_ref }}"
+              echo "C3_REF=${{ inputs.c3_ref }}"
+              echo "KMI_CHECK=${{ inputs.kmi_check && 1 || 0 }}"
+              echo "KMI_BASE_REF=${{ inputs.kmi_base_ref }}"
+              echo "USE_LOCK=${{ inputs.use_lock && 1 || 0 }}"
+              echo "ENABLE_BBG=${{ inputs.enable_bbg && 1 || 0 }}"
+              echo "ENABLE_RCU_LAZY=${{ inputs.enable_rcu_lazy && 1 || 0 }}"
+            } >> "$GITHUB_ENV"
+          fi
+
+      - name: 清出磁碟空間
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell /usr/share/swift || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          avail=$(df --output=avail -BG /mnt 2>/dev/null | tail -n1 | tr -dc '0-9' || echo 0)
+          if [ "${avail:-0}" -ge 40 ]; then
+            sudo mkdir -p /mnt/work && sudo chown "$USER" /mnt/work
+            echo "WORK=/mnt/work" >> "$GITHUB_ENV"
+          fi
+          df -h / /mnt || true
+
+      - name: 加 16 GB swap
+        run: |
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile /swapfile
+          target=/swapfile
+          [ -d /mnt/work ] && target=/mnt/swap16g
+          sudo fallocate -l 16G "$target"
+          sudo chmod 600 "$target"
+          sudo mkswap "$target" >/dev/null
+          sudo swapon "$target"
+          free -h
+
+      - name: 安裝編譯套件
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio zip unzip gawk lld dwarves >/dev/null
+          pahole --version
+
+      - name: 快取 Clang
+        uses: actions/cache@v4
+        with:
+          path: .cache/clang-r563880c
+          key: clang-r563880c-v1
+
+      - name: 執行編譯腳本
+        env:
+          GIT_AUTH_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          CLANG_DIR: ${{ github.workspace }}/.cache/clang-r563880c
+          OUT_DIR: ${{ github.workspace }}/out
+        run: bash scripts/build.sh
+
+      - name: 讀取輸出名稱
+        id: meta
+        if: success()
+        run: cat out/build.env >> "$GITHUB_OUTPUT"
+
+      - name: 上傳刷機包
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.FULL_NAME }}
+          path: |
+            out/${{ steps.meta.outputs.FULL_NAME }}.zip
+            out/${{ steps.meta.outputs.FULL_NAME }}.config
+            out/${{ steps.meta.outputs.FULL_NAME }}.txt
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: 上傳編譯報告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minatooplus13-build-report
+          path: out/report/
+          if-no-files-found: warn
+
+      - name: 建立私人 Release
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.create_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.FULL_NAME }}
+        run: |
+          gh release create "$TAG" \
+            "out/$TAG.zip" "out/$TAG.config" "out/$TAG.txt" \
+            --title "$TAG" --notes-file "out/$TAG.txt" --target "${{ github.sha }}"
+
+      - name: 記錄已編過的 commit
+        if: success() && github.event_name == 'schedule'
+        run: mkdir -p .seen && date -u > .seen/stamp
+
+      - name: 儲存紀錄
+        if: success() && github.event_name == 'schedule'
+        uses: actions/cache/save@v4
+        with:
+          path: .seen
+          key: ${{ needs.check.outputs.key }}

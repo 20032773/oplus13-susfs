@@ -1,0 +1,157 @@
+# minatooplus13 內核編譯專案：給 Claude 的工作規則
+
+全程用繁體中文回覆。使用者從 Android 4 時代就在刷機，懂 fastboot、recovery、root；內核編譯主要靠 Claude。
+
+## 專案目標
+一加 13（dodge，SM8750，陸版刷國際版，備用機）在官方 LineageOS 24 上使用的自編內核：
+component1 builtin + component2 + component3，ThinLTO + AutoFDO，打包成只替換 boot 內核的 AnyKernel3 刷機包。
+只針對官方 LOS 24（不考慮 RR、crDroid、OOS）。編譯一律在 GitHub Actions 上跑；使用者電腦只負責建檔、推送、同步元件鏡像、用 gh 觸發與監看。
+使用者喜歡追最新版，但一定要保留一組「已知正常」的版本（versions.lock）可以退回。
+
+元件代稱：base（內核）、modules、component1（SukiSU Nova）、component2（SUSFS）、component3（Baseband Guard）。
+
+## 命名規則（重要）
+內核名稱 minatooplus13。下列地方只能出現 minatooplus13、內核版本號和日期，不能出現
+root、su、ksu、kernelsu、sukisu、nova、susfs、magisk、hide：
+- uname -r：剛好是 `<內核版本>-minatooplus13`（例如 6.6.144-minatooplus13），後面不能有 hash、+、-dirty
+  - fragment：CONFIG_LOCALVERSION="-minatooplus13"、CONFIG_LOCALVERSION_AUTO=n
+  - make 加 `LOCALVERSION=`（空值，setlocalversion 才不加 +）
+  - scripts/setlocalversion 的 `printf '%s' -dirty` 改成 `printf '%s' ''`
+- /proc/version 的 user@host：預設 minato@minatooplus13，可用 repo variables（KBUILD_BUILD_USER / KBUILD_BUILD_HOST）覆寫
+- AnyKernel3 kernel.string：`minatooplus13 <內核版本>`
+- 刷機包：`minatooplus13-<內核版本>-<YYYYMMDD-HHMM>.zip`，同名 .config 與 .txt
+- txt 只用中性代稱，只記 ref 和 commit，不寫專案名稱和網址
+- workflow / job / step / artifact / release / tag 名稱、README、commit 訊息（用「內核編譯專案」「元件」這類詞）
+- 元件鏡像 repo：minatooplus13-c1、minatooplus13-c2（私人）
+
+例外：編譯腳本與設定檔本來就要寫出元件網址和設定名稱（CONFIG_KSU 等），所以 repo 都是私人的。
+不要為了改名去改元件內部的程式碼、字串或識別名稱（會讓管理器不相容）。
+build.sh 會自動檢查 uname、user@host、zip 檔名、kernel.string、txt 內容，違規就讓流程失敗。
+
+## 硬性規則（不可違反）
+1. 不超頻、不改溫控、不改充電：不碰頻率表、thermal、快充電流、電池相關設定。
+2. 不能改動 KMI：vendor_dlkm / system_dlkm 模組是 LOS 自己編的，匯出符號 CRC 一變就載不進來（Wi-Fi、相機、指紋、藍牙會壞）。每次改動都要跑 KMI 比對。
+3. 只刷 Image，只有 =y 的選項有效；=m 的東西（zram、zsmalloc、WALT、藍牙…）來自 LOS，改了沒用。
+4. CONFIG_HZ 維持 250。
+5. 不關除錯選項：SCHED_DEBUG、SCHEDSTATS、PAGE_OWNER、SLUB_DEBUG、KFENCE、KASAN_HW_TAGS、DEBUG_FS（會改結構體、破壞 KMI）。
+6. 不加：-O3、Polly、Full LTO、BORE、LZ4KD 或任何改內核標頭的 ZRAM 補丁、HMBIRD/Fengchi、add_timeout_wakelocks_globally、force_tcp_nodelay、ext4 補丁（/data、/metadata 是 f2fs）。
+7. AnyKernel3 只寫 boot，絕不寫 xbl、abl、modem、super 或其他分區（anykernel.sh 只用 split_boot + flash_boot，不用 write_boot）。
+8. CONFIG_BBG_BLOCK_BOOT、CONFIG_BBG_BLOCK_RECOVERY 保持 n。
+9. 不幫使用者刷機、不執行 fastboot / adb 寫入指令；需要手機資訊時給指令讓使用者自己跑、貼結果。
+10. 不自己 sudo 安裝套件；缺什麼列給使用者（Actions VM 裡用 apt 安裝不在此限）。
+11. 遇到 KMI 變動、補丁套不上、UAPI 版本對不上、或想改設計時，先停下來說明原因和選項，不要硬蓋過去（例如不要用 __GENKSYMS__ 掩蓋 CRC 變動）。
+12. 不把任何 token 或金鑰 commit 進 repo。
+
+## 原始碼與整合方式
+- base：https://github.com/LineageOS/android_kernel_oneplus_sm8750 分支 lineage-24.0（6.6.144，含 ASB-2026-11-02）。
+  2026-11-28 最新 commit 01ee97578159（11-07）。
+- modules：https://github.com/LineageOS/android_kernel_oneplus_sm8750-modules lineage-24.0，必須 clone 在內核旁邊、資料夾名稱 sm8750-modules
+  （內核裡十幾個符號連結指到 ../../../sm8750-modules，少了 Kconfig 會報錯）。2026-11-28 最新 95464088e045（11-22）。
+- LOS 官方 build 的 /proc/version 帶 -g<12碼hash> = 該版 LOS 的內核 commit，可直接當 KERNEL_REF（build.sh 會用 GitHub API 解析縮寫 hash）。
+- component1：clone 成內核根目錄 KernelSU/（完整歷史 + 本地 main），再 `sh KernelSU/kernel/setup.sh <commit>`。
+- component2：https://gitlab.com/simonpunk/susfs4ksu.git gki-android15-6.6（v2.4.0，2026-11-28 為 f98f0822）。
+  kernel_patches/fs/* → fs/，kernel_patches/include/linux/* → include/linux/，只套 50_add_susfs_in_gki-android15-6.6.patch。
+  不套 10_enable_susfs_for_ksu.patch，不加 sucompat 手動 hook。git apply 失敗才用 patch -p1 -F3；再失敗就停下列 .rej。
+  v2.4.0 bug：ENABLE_LOG=n 時 fs/susfs.c 的 #else 少了 SUSFS_LOGI_RL / SUSFS_LOGE_RL 空巨集，build.sh 自動補（上游修好就跳過）。
+- component3：https://github.com/vc-teahouse/Baseband-guard（2026-11-28 main 48d9fdea），clone 到 Baseband-guard/，`sh Baseband-guard/setup.sh <commit>`。
+  baseband_guard 要加在 CONFIG_LSM 結尾，編譯紀錄要出現「Baseband_guard was found in CONFIG_LSM」。setup.sh 需要 gawk。
+  6.6 走標準 LSM blob，不改 SELinux 結構體。只限制 su/ksu/magisk 域啟動的程式，LOS OTA（update_engine）不受影響。
+  放行分區：boot、init_boot、vendor_boot、dtbo、userdata、metadata、misc、vbmeta、recovery。
+
+## component1 版本選擇規則（2026-11-28 實測）
+- 自架站 https://git.zako.shirkneko.top:20004/shirkneko/SukiSU 可從使用者電腦連線（約 2 秒），但 Actions 不直接連：
+  一律由 scripts/sync_components.sh 鏡像到私人 repo minatooplus13-c1。
+- 自架站分支（2026-11-28）：
+  - main b7e3fdd5（4112 commit）：LKM 線，kernel/Kconfig 沒有 KSU_SUSFS。tag v3.0.0-r1 = 39feda0c（11-21，4062 commit）在 main 上 → 不能用。
+  - builtin caa5113e（11-28）：其實是 GitHub 鏡像 builtin-new 那條線的延續（setup.sh 的 clone 網址還寫 builtin-new），
+    11-28 進了 20 多個重構 commit（kbuild 拆到 kernel/kbuild-config/*.mk、sepolicy 重寫、KPM 3.10…）。
+    有 KSU_SUSFS、KSU_SUSFS_INLINE_HOOK（預設 y，SUSFS 時唯一支援的 hook）、KSU_LSM_SECURITY_HOOKS 等選項。UAPI=6（uapi/supercall.h 的 #define）。
+    **使用者選定第一版用這個。**
+  - builtin-old adf6e86d（11-21）：kernel/ 內容和 GitHub 鏡像 builtin 4bec532 相同，只差 Makefile 版本號算法指向自架站。UAPI=6。當備援。
+- GitHub 鏡像 https://github.com/SukiSU-Nova/SukiSU-Nova（只當自架站連不上時的備援）：builtin 4bec532、builtin-new 5a3ec414、main 1439545，
+  歷史和自架站不同（commit hash 都不一樣），版本號公式是 30000 + main commit 數 − 4001。
+- 選版優先順序：自架站有 SUSFS 整合的 builtin tag → 自架站 builtin 最新 → GitHub 鏡像 builtin 最新。
+  不管哪個，UAPI 必須等於 MANAGER_UAPI（預設 6），不符就失敗並告訴使用者。
+- 判斷相容看 UAPI（Natives.kt：kernelUAPIVersion == managerUAPIVersion），不是版本號。
+  HomeUiState.isVersionMismatch 還會比版本號，但只有在開了版本偽裝時才顯示警告。
+- 版本號：管理器 = 30000 + `git rev-list --count HEAD` + 996。使用者的管理器 v3.0.0-r1（35100-6）= 自架站 main 上第 4104 個 commit eeeb52ea（11-25），
+  是 CI 在 main 上編的，版本名稱沿用最近的 tag。
+  內核端（自架站版）= 30000 + main commit 數 + 996；先查自架站 Gitea API（沒有逾時設定 → Actions 卡住的原因），失敗才看本地 main。
+  build.sh 用 curl shim 擋掉對自架站的連線，所以一律用本地 main 的 commit 數；鏡像的 main 停在 eeeb52ea → 內核顯示 35100，和管理器一致。
+  換管理器時：`MANAGER_VERSION=<新版本號> scripts/sync_components.sh`，腳本會在 main 上找出對應的 commit。
+- CONFIG_KSU_FEATURE_ADBROOT 預設 y，執行時預設關，保留。
+
+## 設定
+- 產生方式照 LOS vendor/lineage/build/tasks/kernel.mk：gki_defconfig → olddefconfig → merge_config.sh -m 依序合併
+  vendor/sun_perf.config、vendor/oplus/sun_perf.config、configs/op13.config（、configs/bbg.config、configs/rcu-lazy.config），每合一個就 olddefconfig。
+- LOS 原版：LTO_NONE、AutoFDO 沒開、TCP cubic、ZRAM 預設 lzo-rle、HZ=250、LOCALVERSION="-4k" + LOCALVERSION_AUTO=y。
+- 改 LOCALVERSION 不影響 KMI（MODVERSIONS=y，只比 CRC）。
+- CONFIG_CMDLINE 是 EXTEND 模式，內建 cgroup_disable=pressure、kvm-arm.mode=protected 等，不要刪。
+- TMPFS_XATTR 對應的 shmem xattrs 欄位本來就存在，開啟不影響 KMI。
+- gki_defconfig 開了 DEBUG_INFO_BTF + DWARF5 → 編譯環境一定要有 pahole ≥ 1.21（Actions 裝 dwarves）。
+  沒有 pahole 時 Kconfig 會悄悄關掉 BTF / BTF_MODULES，struct module 跟 LOS 不同，但兩邊都在同一環境編所以 KMI 比對抓不到。build.sh 會檢查 DEBUG_INFO_BTF=y。
+- build.sh 會用乾淨樹產生原版 .config 和我們的比對，只允許元件、LTO/AutoFDO、LOCALVERSION、TCP 預設、TMPFS_XATTR/POSIX_ACL、CMDLINE 變動；
+  其他差異讓流程失敗（報告在 build-report/config-diff.txt）。
+
+## 編譯器
+- AOSP Clang r563880c（Clang 21）：android16-qpr2-release 的 clang-r563880c.tar.gz。不要用 ZyCromerZ Clang。
+- make：ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION=，只編 Image。
+- AutoFDO：CLANG_AUTOFDO_PROFILE=<內核絕對路徑>/android/gki/aarch64/afdo/kernel.afdo + CONFIG_AUTOFDO_CLANG=y。
+- 驗證：kernel/sched/.core.o.cmd 要有 -fprofile-sample-use 和 -flto=thin。
+
+## 模組簽章
+- 刪除 android/abi_gki_protected_exports_*（自編 Image 的簽章金鑰不同，system_dlkm 模組會被當成未簽章；清單 512 個符號含 bluetooth.ko 的 bt_*）。
+- LOS 用 make 編，KMI 白名單是空的，刪檔就夠了。
+
+## KMI 比對
+- KMI_CHECK=1：另外 clone 乾淨內核（KERNEL_REPO 是 LOS 時預設用同一個 commit，否則 lineage-24.0），旁邊一樣放 sm8750-modules，
+  用原版設定、同一編譯器編 Image，比對兩份 vmlinux.symvers。
+- 輸出 kmi-crc-changed.txt、kmi-missing.txt、kmi-added.txt、kmi-summary.txt（build-report，不進刷機包）。
+- CRC 變動或符號不見 → 失敗；新增只有 sukisu_* 視為正常（目前 component1 匯出 4 個：sukisu_compact_find_symbol、sukisu_super_access、
+  sukisu_super_container_of、sukisu_super_find_struct）。
+- 先前實測（GitHub 鏡像 builtin 4bec532 + v2.4.0 + component3 on 6.6.144）：16,717 個符號 CRC 一致、多 4 個 sukisu_*；2 核約 17 分鐘、Image 約 32 MB。
+  換成自架站 builtin caa5113e 後要重新驗證。
+
+## AnyKernel3
+- 從 https://github.com/osm0sis/AnyKernel3 只取 tools、META-INF、LICENSE，加 anykernel/anykernel.sh 和 Image；zip 裡不能有 README 或帶元件名稱的檔案。
+  （tools/magiskboot 是 AnyKernel3 的打包工具，不是元件，必須保留。）
+- BLOCK=boot、IS_SLOT_DEVICE=1、split_boot + flash_boot、do.modules=0、do.systemless=0、do.devicecheck=1。
+- device.name：dodge、OP5D0DL1、OP5D55L1（2026-11-24 LOS nightly 的 getprop：ro.product.device=ro.build.product=OP5D0DL1、
+  ro.product.vendor.device=OP5D55L1）。recovery 下的屬性值還沒驗證，等使用者貼結果再補。
+
+## 常用指令
+```bash
+scripts/sync_components.sh                                   # 同步 component1 鏡像（main 停在 35100）
+MANAGER_VERSION=35200 scripts/sync_components.sh             # 換管理器
+SYNC_C2=1 scripts/sync_components.sh                         # 連 component2 一起鏡像
+gh workflow run build.yml -f kernel_ref=lineage-24.0 -f c1_ref=builtin -f kmi_check=true
+gh workflow run build.yml -f use_lock=true                   # 用已知正常的組合
+gh run list --workflow build.yml -L 5
+gh run watch <run-id> --exit-status
+gh run view <run-id> --log-failed
+gh run download <run-id> -D out/run-<run-id>
+```
+
+## 後續階段規則（等使用者確認第一版能開機後才做）
+### A. 升級到 6.6.163 LTS
+- ACK https://android.googlesource.com/kernel/common android15-6.6-lts（6.6.163）。和 LOS 24 共同祖先：2026-11-02 的 6.6.144（33f64c1712cc）。
+- 在私人 fork（中性命名，如 minatooplus13-kernel）開 lineage-24.0-lts，抓完整歷史後 merge。預期 34 個程式檔衝突：
+  - 高通驅動（clk-rcg2、qcom-cpufreq-hw、thermal/qcom/tsens、ufs-qcom、soc/qcom/ice、qcom_scm、qcom_scm-smc、rpmh-rsc、icc-rpm、bam_dma、
+    remoteproc、rpmsg glink、slimbus、qrtr/mhi）：以 LOS 為主，只補上游修正；拿不準保留 LOS 並告訴使用者
+  - fs/f2fs/segment.c 仔細合
+  - arm64 el2_setup.h、tools/sysreg、i2c-core-base、kernel/events/core、dma/swiotlb、virtio_mmio、fbcon、coresight、ip_gre：正常合併
+  - btmtk、team_core、nfsd、xfs、Documentation：選任一邊
+  - 衝突一個一個跟使用者確認
+- 合完 component2 的 namespace.c、stat.c 需要 fuzz（上游多了 MNT_UMOUNT、STATX_ATTR_VERITY），要人工確認。
+- `KERNEL_REPO=<fork> KERNEL_REF=lineage-24.0-lts KMI_CHECK=1 KMI_BASE_REF=lineage-24.0`，KMI 必須一致。
+- 先編一版不加三個元件的純內核給使用者測，再加回去。LOS 自己 merge LTS 後改回直接用 LOS 分支。
+### B. 選用功能（各自開關、預設關、一次只開一個、每項都跑 KMI_CHECK）
+RCU lazy（configs/rcu-lazy.config）、BBRv3（WildKernels/kernel_patches android15-6.6 backport）、
+省電小補丁（WildKernels/kernel_patches/common：avoid_extra_s2idle_wake_attempts、minimise_wakeup_time、add_limitation_scaling_min_freq、
+disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核）。ADIOS 先不做。
+### C. 執行階段模組（和內核分開，中性命名）
+ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.kernel.post_boot-memory.sh 設定。
+需 swapoff → reset → comp_algorithm → disksize → mkswap → swapon，時機在 LOS 腳本之後。先跟使用者討論。
+### D. 每次更新
+- LOS OTA 會覆蓋 boot：從新的 /proc/version 抓 -g 後面的 hash 當 KERNEL_REF，在 Actions 重編、跑 KMI_CHECK，確認能開機後更新 versions.lock。
+- 管理器更新：先 sync_components.sh 同步對應的 component1，確認 UAPI 一致再編。

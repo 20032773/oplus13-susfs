@@ -1,0 +1,601 @@
+#!/usr/bin/env bash
+# minatooplus13 內核編譯腳本
+# 在 GitHub Actions 上執行，也可以在 Linux 本機執行（缺少的工具會列出來，不會自動安裝）。
+#
+# 流程：下載 → 檢查 UAPI → 整合三個元件 → 補 component2 巨集 → 刪 protected exports
+#       → 修 setlocalversion → 產生 .config → 驗證關鍵選項 → 只編 Image
+#       → KMI 比對 → 命名檢查 → 打包
+set -Eeuo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+# shellcheck source=scripts/lib.sh
+. "$SCRIPT_DIR/lib.sh"
+
+NAME=minatooplus13
+LOS_KERNEL_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750
+LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modules
+
+# ----------------------------- 參數（環境變數） -----------------------------
+: "${KERNEL_REPO:=$LOS_KERNEL_REPO}"
+: "${KERNEL_REF:=lineage-24.0}"            # 分支、tag、完整或縮寫 commit 都可以
+: "${MODULES_REPO:=$LOS_MODULES_REPO}"
+: "${MODULES_REF:=lineage-24.0}"
+: "${C1_REPO:=https://github.com/20032773/minatooplus13-c1.git}"
+: "${C1_REF:=builtin}"
+: "${C1_MAIN_BRANCH:=main}"                # 版本號以這個分支的 commit 數計算
+: "${C2_REPO:=https://gitlab.com/simonpunk/susfs4ksu.git}"
+: "${C2_REF:=gki-android15-6.6}"
+: "${C3_REPO:=https://github.com/vc-teahouse/Baseband-guard}"
+: "${C3_REF:=main}"
+: "${AK3_REPO:=https://github.com/osm0sis/AnyKernel3}"
+: "${AK3_REF:=master}"
+: "${MANAGER_UAPI:=6}"
+: "${ENABLE_BBG:=1}"
+: "${ENABLE_RCU_LAZY:=0}"
+: "${KMI_CHECK:=1}"
+: "${KMI_BASE_REPO:=$LOS_KERNEL_REPO}"
+: "${KMI_BASE_REF:=}"                      # 空白：KERNEL_REPO 是 LOS 時用同一個 commit，否則用 lineage-24.0
+: "${KMI_BASE_MODULES_REPO:=$LOS_MODULES_REPO}"
+: "${KMI_BASE_MODULES_REF:=}"              # 空白：跟 MODULES_REF 相同
+: "${USE_LOCK:=0}"
+: "${LOCK_FILE:=$ROOT/versions.lock}"
+: "${JOBS:=$(nproc 2>/dev/null || echo 2)}"
+: "${CLANG_DIR:=$ROOT/.cache/clang-r563880c}"
+: "${CLANG_URL:=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android16-qpr2-release/clang-r563880c.tar.gz}"
+: "${CLANG_EXPECT:=r563880c}"
+: "${KBUILD_BUILD_USER:=minato}"
+: "${KBUILD_BUILD_HOST:=minatooplus13}"
+: "${WORK:=$ROOT/work}"
+: "${OUT_DIR:=$ROOT/out}"
+: "${BUILD_TZ:=Asia/Taipei}"
+: "${GIT_AUTH_TOKEN:=}"                    # 讀取私人鏡像 repo 用；不會印出來
+: "${C1_ONLINE_HOST:=git.zako.shirkneko.top}" # 編譯時擋掉對這個主機的連線（避免卡住、讓版本號固定）
+export KBUILD_BUILD_USER KBUILD_BUILD_HOST
+
+REPORT="$OUT_DIR/report"
+LOG="$REPORT/build.log"
+SRC="$WORK/src"                 # 主要內核：$SRC/kernel 與 $SRC/sm8750-modules（必須相鄰）
+KSRC="$SRC/kernel"
+KOUT="$WORK/out-main"
+STOCK_OUT="$WORK/out-stock"     # 用乾淨樹產生的原版 .config（只跑 Kconfig，不編）
+KMI_SRC="$WORK/kmi"             # KMI 比對用的乾淨內核
+KMI_KSRC="$KMI_SRC/kernel"
+KMI_OUT="$WORK/out-kmi"
+SHIM="$WORK/shim"
+
+mkdir -p "$WORK" "$OUT_DIR" "$REPORT"
+rm -f "$REPORT"/* "$OUT_DIR"/*.zip "$OUT_DIR"/*.config "$OUT_DIR"/*.txt "$OUT_DIR"/build.env 2>/dev/null || true
+exec > >(tee -a "$LOG") 2>&1
+
+CURRENT_STEP="初始化"
+trap 'rc=$?; printf "\n[x] 流程失敗（步驟：%s，結束碼 %s）\n" "$CURRENT_STEP" "$rc" >&2' ERR
+
+# --------------------------------- 工具 ---------------------------------
+need_tools() {
+	local missing=() t
+	for t in git curl make bc bison flex zip unzip gawk cpio pahole perl tar python3 sed grep awk sort patch base64; do
+		command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+	done
+	if [ ${#missing[@]} -gt 0 ]; then
+		die "缺少工具：${missing[*]}（Ubuntu 套件：git curl make bc bison flex zip unzip gawk cpio dwarves perl tar python3 binutils libssl-dev libelf-dev）"
+	fi
+	pahole --version | sed 's/^/[*] pahole /'
+}
+
+setup_git_auth() {
+	export GIT_TERMINAL_PROMPT=0
+	[ -n "$GIT_AUTH_TOKEN" ] || return 0
+	local owner
+	owner=$(printf '%s' "$C1_REPO" | sed -nE 's#^https://github\.com/([^/]+)/.*#\1#p')
+	[ -n "$owner" ] || return 0
+	# 只對 https://github.com/<owner>/ 底下的 repo 帶認證，token 不寫進任何 .git/config
+	export GIT_CONFIG_COUNT=1
+	export GIT_CONFIG_KEY_0="http.https://github.com/${owner}/.extraheader"
+	GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GIT_AUTH_TOKEN" | base64 | tr -d '\n')"
+	export GIT_CONFIG_VALUE_0
+}
+
+setup_shim() {
+	rm -rf "$SHIM"; mkdir -p "$SHIM"
+	local real_curl
+	real_curl=$(command -v curl)
+	cat > "$SHIM/curl" <<EOF
+#!/bin/sh
+# 編譯期間擋掉 component1 自架站的 API 查詢：避免 Actions 卡住，版本號改用本地 main 的 commit 數。
+for a in "\$@"; do
+	case "\$a" in *${C1_ONLINE_HOST}*) exit 7 ;; esac
+done
+exec "$real_curl" "\$@"
+EOF
+	chmod +x "$SHIM/curl"
+	# component3 的 setup.sh 需要 gawk
+	ln -sf "$(command -v gawk)" "$SHIM/awk"
+	export PATH="$SHIM:$PATH"
+}
+
+setup_clang() {
+	if [ ! -x "$CLANG_DIR/bin/clang" ]; then
+		log "下載 Clang：$CLANG_URL"
+		mkdir -p "$CLANG_DIR"
+		curl -fL --retry 3 --retry-delay 10 -o "$WORK/clang.tar.gz" "$CLANG_URL"
+		tar -xzf "$WORK/clang.tar.gz" -C "$CLANG_DIR"
+		rm -f "$WORK/clang.tar.gz"
+	fi
+	export PATH="$CLANG_DIR/bin:$PATH"
+	CLANG_VERSION=$(clang --version | head -n1)
+	log "編譯器：$CLANG_VERSION"
+	case "$CLANG_VERSION" in
+		*"$CLANG_EXPECT"*) ;;
+		*) die "編譯器版本不是 $CLANG_EXPECT" ;;
+	esac
+	command -v ld.lld >/dev/null || die "找不到 ld.lld"
+}
+
+# --------------------------------- git ---------------------------------
+# resolve_ref <repo> <ref> → 完整 40 碼 commit
+resolve_ref() {
+	local repo=$1 ref=$2 out sha="" owner name
+	if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then echo "$ref"; return 0; fi
+	out=$(git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}" 2>/dev/null) ||
+		die "git ls-remote 失敗：$repo"
+	sha=$(awk -v r="refs/tags/$ref^{}" '$2==r{print $1}' <<<"$out")
+	[ -n "$sha" ] || sha=$(awk -v r="refs/tags/$ref" '$2==r{print $1}' <<<"$out")
+	[ -n "$sha" ] || sha=$(awk -v r="refs/heads/$ref" '$2==r{print $1}' <<<"$out")
+	if [ -z "$sha" ] && [[ $ref =~ ^[0-9a-f]{7,39}$ ]] && [[ $repo =~ ^https://github\.com/([^/]+)/([^/]+)$ ]]; then
+		owner=${BASH_REMATCH[1]}; name=${BASH_REMATCH[2]%.git}
+		sha=$(curl -fsSL --max-time 30 \
+			${GIT_AUTH_TOKEN:+-H "Authorization: Bearer $GIT_AUTH_TOKEN"} \
+			"https://api.github.com/repos/$owner/$name/commits/$ref" 2>/dev/null |
+			python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha",""))' 2>/dev/null || true)
+	fi
+	[[ $sha =~ ^[0-9a-f]{40}$ ]] || die "無法解析 ref：$ref（$repo）"
+	echo "$sha"
+}
+
+# fetch_shallow <目錄> <repo> <commit>：只抓一個 commit，強制 checkout 並清掉所有修改
+fetch_shallow() {
+	local dir=$1 repo=$2 sha=$3
+	if [ ! -d "$dir/.git" ]; then
+		rm -rf "$dir"; mkdir -p "$dir"
+		git -C "$dir" init -q
+		git -C "$dir" remote add origin "$repo"
+	else
+		git -C "$dir" remote set-url origin "$repo"
+	fi
+	if ! git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null; then
+		if ! git -C "$dir" fetch -q --depth=1 origin "$sha"; then
+			warn "無法直接抓 commit $sha，改抓完整分支"
+			git -C "$dir" fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+		fi
+	fi
+	git -C "$dir" checkout -q -f --detach "$sha"
+	git -C "$dir" clean -q -ffdx
+	git -C "$dir" reset -q --hard "$sha"
+}
+
+# fetch_full <目錄> <repo>：完整 clone（保留歷史與所有分支）
+fetch_full() {
+	local dir=$1 repo=$2
+	rm -rf "$dir"
+	git clone -q --no-checkout "$repo" "$dir"
+}
+
+# --------------------------------- 設定 ---------------------------------
+# kmake <src> <out> [參數...]
+kmake() {
+	local src=$1 out=$2; shift 2
+	make -C "$src" O="$out" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= "$@"
+}
+
+# gen_config <src> <out> [我們的 fragment...]：照 LOS kernel.mk 的方式產生 .config
+gen_config() {
+	local src=$1 out=$2 f; shift 2
+	rm -rf "$out"; mkdir -p "$out"
+	cp "$src/arch/arm64/configs/gki_defconfig" "$out/.config"
+	kmake "$src" "$out" olddefconfig >/dev/null
+	for f in "$src/arch/arm64/configs/vendor/sun_perf.config" \
+		"$src/arch/arm64/configs/vendor/oplus/sun_perf.config" "$@"; do
+		[ -f "$f" ] || die "找不到設定檔：$f"
+		log "合併設定：${f#"$src"/}"
+		# -m 模式下 merge_config.sh 寫入的是 $KCONFIG_CONFIG，所以明確指定成 $out/.config
+		(cd "$out" && KCONFIG_CONFIG="$out/.config" "$src/scripts/kconfig/merge_config.sh" -m -O "$out" "$out/.config" "$f" >/dev/null)
+		kmake "$src" "$out" olddefconfig >/dev/null
+	done
+}
+
+cfg_val() { sed -n "s/^CONFIG_$2=//p" "$1/.config"; }
+
+# ------------------------------- 版本鎖 -------------------------------
+lock_get() { sed -nE "s/^$1=([0-9a-f]{40}).*/\1/p" "$LOCK_FILE" | head -n1; }
+
+# ======================================================================
+step "環境檢查"
+need_tools
+setup_git_auth
+setup_shim
+setup_clang
+log "JOBS=$JOBS  KBUILD_BUILD_USER=$KBUILD_BUILD_USER  KBUILD_BUILD_HOST=$KBUILD_BUILD_HOST"
+
+# ======================================================================
+step "解析版本"
+C1_MAIN_SHA=""
+if [ "$USE_LOCK" = "1" ]; then
+	[ -f "$LOCK_FILE" ] || die "找不到 $LOCK_FILE"
+	KERNEL_SHA=$(lock_get base); MODULES_SHA=$(lock_get modules)
+	C1_SHA=$(lock_get component1); C1_MAIN_SHA=$(lock_get component1_main)
+	C2_SHA=$(lock_get component2); C3_SHA=$(lock_get component3)
+	for v in KERNEL_SHA MODULES_SHA C1_SHA C1_MAIN_SHA C2_SHA C3_SHA; do
+		[ -n "${!v}" ] || die "versions.lock 缺少 $v 對應的 commit"
+	done
+	grep -qE '^verified=yes' "$LOCK_FILE" || warn "versions.lock 標記為尚未實機確認（verified 不是 yes）"
+	KERNEL_REF="lock"; MODULES_REF="lock"; C1_REF="lock"; C2_REF="lock"; C3_REF="lock"
+else
+	KERNEL_SHA=$(resolve_ref "$KERNEL_REPO" "$KERNEL_REF")
+	MODULES_SHA=$(resolve_ref "$MODULES_REPO" "$MODULES_REF")
+	C1_SHA=$(resolve_ref "$C1_REPO" "$C1_REF")
+	C2_SHA=$(resolve_ref "$C2_REPO" "$C2_REF")
+	C3_SHA=$(resolve_ref "$C3_REPO" "$C3_REF")
+fi
+if [ -z "$KMI_BASE_REF" ]; then
+	if [ "${KERNEL_REPO%.git}" = "$LOS_KERNEL_REPO" ]; then KMI_BASE_REF=$KERNEL_SHA; else KMI_BASE_REF=lineage-24.0; fi
+fi
+: "${KMI_BASE_MODULES_REF:=$MODULES_SHA}"
+log "base       $KERNEL_REF  $KERNEL_SHA"
+log "modules    $MODULES_REF  $MODULES_SHA"
+log "component1 $C1_REF  $C1_SHA"
+log "component2 $C2_REF  $C2_SHA"
+log "component3 $C3_REF  $C3_SHA (啟用=$ENABLE_BBG)"
+
+# ======================================================================
+step "下載內核與 modules"
+fetch_shallow "$KSRC" "$KERNEL_REPO" "$KERNEL_SHA"
+fetch_shallow "$SRC/sm8750-modules" "$MODULES_REPO" "$MODULES_SHA"
+KVER=$(make -s -C "$KSRC" kernelversion | tail -n1)
+[[ $KVER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "讀不到內核版本：$KVER"
+log "內核版本：$KVER"
+# 確認 sm8750-modules 的符號連結都接得上
+broken=$(cd "$KSRC" && find . -path ./.git -prune -o -xtype l -print 2>/dev/null | grep -c . || true)
+log "斷掉的符號連結數：$broken"
+
+# 用還沒改過的樹產生原版 .config，之後拿來比對設定差異
+gen_config "$KSRC" "$STOCK_OUT"
+
+# ======================================================================
+step "component1：下載並檢查 UAPI"
+fetch_full "$KSRC/KernelSU" "$C1_REPO"
+git -C "$KSRC/KernelSU" checkout -q --detach "$C1_SHA"
+if [ -z "$C1_MAIN_SHA" ]; then
+	C1_MAIN_SHA=$(git -C "$KSRC/KernelSU" rev-parse "origin/$C1_MAIN_BRANCH")
+fi
+git -C "$KSRC/KernelSU" branch -f "$C1_MAIN_BRANCH" "$C1_MAIN_SHA"
+C1_UAPI=$(c1_uapi_version "$KSRC/KernelSU" HEAD)
+[ -n "$C1_UAPI" ] || die "讀不到 component1 的 UAPI 版本"
+log "component1 UAPI=$C1_UAPI，管理器 UAPI=$MANAGER_UAPI"
+[ "$C1_UAPI" = "$MANAGER_UAPI" ] || die "UAPI 版本不符：內核端 $C1_UAPI ≠ 管理器 $MANAGER_UAPI。請先確認管理器版本，或改用其他 component1 ref。"
+c1_has_susfs "$KSRC/KernelSU" HEAD || die "component1 的 kernel/Kconfig 沒有 KSU_SUSFS 選項（不是有整合 component2 的版本）"
+if formula=$(c1_version_formula "$KSRC/KernelSU" HEAD); then
+	read -r vb vs vo <<<"$formula"
+	C1_MAIN_COUNT=$(git -C "$KSRC/KernelSU" rev-list --count "$C1_MAIN_BRANCH")
+	C1_EXPECT_VERSION=$(c1_calc_version "$vb" "$vs" "$vo" "$C1_MAIN_COUNT")
+	log "預期版本號：$vb $vs $vo + main commit 數 $C1_MAIN_COUNT = $C1_EXPECT_VERSION"
+else
+	C1_EXPECT_VERSION=""
+	warn "讀不到 component1 的版本號公式"
+fi
+
+step "component1：整合"
+# setup.sh 裡的 git pull 在 detached HEAD 下會失敗，屬正常；之後會 checkout 指定的 commit
+if [[ ! $C1_REF =~ ^[0-9a-f]{7,40}$ ]] && [ "$C1_REF" != lock ]; then export KSU_BUILD_REF="$C1_REF"; fi
+(cd "$KSRC" && sh KernelSU/kernel/setup.sh "$C1_SHA")
+[ "$(git -C "$KSRC/KernelSU" rev-parse HEAD)" = "$C1_SHA" ] || die "component1 的 checkout 被 setup.sh 改掉了"
+git -C "$KSRC/KernelSU" branch -f "$C1_MAIN_BRANCH" "$C1_MAIN_SHA" 2>/dev/null || true
+
+# ======================================================================
+step "component2：整合"
+fetch_shallow "$WORK/c2" "$C2_REPO" "$C2_SHA"
+C2_PATCH=$(ls "$WORK/c2/kernel_patches/"50_add_susfs_in_gki-android15-6.6.patch 2>/dev/null || true)
+[ -n "$C2_PATCH" ] || die "找不到 component2 的 50_ 補丁"
+cp -r "$WORK/c2/kernel_patches/fs/." "$KSRC/fs/"
+cp -r "$WORK/c2/kernel_patches/include/linux/." "$KSRC/include/linux/"
+if (cd "$KSRC" && git apply --check "$C2_PATCH" 2>/dev/null); then
+	(cd "$KSRC" && git apply "$C2_PATCH")
+	ok "git apply 成功"
+else
+	warn "git apply 失敗，改用 patch -p1 -F3"
+	if ! (cd "$KSRC" && patch -p1 -F3 --no-backup-if-mismatch < "$C2_PATCH"); then
+		(cd "$KSRC" && find . -name '*.rej' -not -path './.git/*' -print -exec cat {} \;)
+		die "component2 補丁套不上，請看上面的 .rej"
+	fi
+	ok "patch -p1 -F3 成功（有 fuzz，請人工確認）"
+fi
+C2_VERSION=$(sed -nE 's/^#define SUSFS_VERSION "([^"]+)".*/\1/p' "$KSRC/include/linux/susfs.h" | head -n1)
+log "component2 版本：$C2_VERSION"
+
+step "component2：補上關閉 log 時缺少的巨集"
+if [ "$(grep -c 'define SUSFS_LOGI_RL' "$KSRC/fs/susfs.c")" -ge 2 ]; then
+	ok "上游已修正，略過"
+elif grep -qE '^#define SUSFS_LOGE\(fmt, \.\.\.\)[[:space:]]*$' "$KSRC/fs/susfs.c"; then
+	sed -i -E '/^#define SUSFS_LOGE\(fmt, \.\.\.\)[[:space:]]*$/a #define SUSFS_LOGI_RL(fmt, ...)\n#define SUSFS_LOGE_RL(fmt, ...)' "$KSRC/fs/susfs.c"
+	[ "$(grep -c 'define SUSFS_LOGI_RL' "$KSRC/fs/susfs.c")" -ge 2 ] || die "補巨集失敗"
+	ok "已補上 SUSFS_LOGI_RL / SUSFS_LOGE_RL 空巨集"
+else
+	die "fs/susfs.c 的 log 巨集結構和預期不同，請人工確認"
+fi
+
+# ======================================================================
+if [ "$ENABLE_BBG" = "1" ]; then
+	step "component3：整合"
+	fetch_full "$KSRC/Baseband-guard" "$C3_REPO"
+	git -C "$KSRC/Baseband-guard" checkout -q --detach "$C3_SHA"
+	(cd "$KSRC" && sh Baseband-guard/setup.sh "$C3_SHA")
+	[ "$(git -C "$KSRC/Baseband-guard" rev-parse HEAD)" = "$C3_SHA" ] || die "component3 的 checkout 被 setup.sh 改掉了"
+fi
+
+# ======================================================================
+step "刪除 protected exports 清單"
+n=$(ls "$KSRC"/android/abi_gki_protected_exports_* 2>/dev/null | wc -l)
+rm -f "$KSRC"/android/abi_gki_protected_exports_*
+ok "已刪除 $n 個檔案"
+
+step "修改 setlocalversion"
+if grep -q "printf '%s' -dirty" "$KSRC/scripts/setlocalversion"; then
+	sed -i "s/printf '%s' -dirty/printf '%s' ''/" "$KSRC/scripts/setlocalversion"
+	ok "已移除 -dirty"
+else
+	warn "setlocalversion 裡沒有 -dirty 那行，略過"
+fi
+
+# ======================================================================
+step "產生 .config"
+FRAGS=("$ROOT/configs/op13.config")
+[ "$ENABLE_BBG" = "1" ] && FRAGS+=("$ROOT/configs/bbg.config")
+[ "$ENABLE_RCU_LAZY" = "1" ] && FRAGS+=("$ROOT/configs/rcu-lazy.config")
+gen_config "$KSRC" "$KOUT" "${FRAGS[@]}"
+
+step "驗證關鍵選項"
+fail=0
+want() { # want <選項> <期望值>
+	local got
+	got=$(cfg_val "$KOUT" "$1")
+	if [ "$got" = "$2" ]; then ok "CONFIG_$1=$got"; else warn "CONFIG_$1 期望 $2，實際「${got:-未設定}」"; fail=1; fi
+}
+unset_ok() { # unset_ok <選項>：必須是未設定
+	local got
+	got=$(cfg_val "$KOUT" "$1")
+	if [ -z "$got" ]; then ok "CONFIG_$1 未設定"; else warn "CONFIG_$1 應為未設定，實際 $got"; fail=1; fi
+}
+want LTO_CLANG_THIN y
+unset_ok LTO_NONE
+want AUTOFDO_CLANG y
+want KSU y
+want KSU_SUSFS y
+unset_ok KSU_SUSFS_ENABLE_LOG
+unset_ok KPM
+want HZ 250
+want CFI_CLANG y
+want MODVERSIONS y
+want DEFAULT_TCP_CONG '"bbr"'
+want LOCALVERSION '"-minatooplus13"'
+unset_ok LOCALVERSION_AUTO
+want DEBUG_INFO_BTF y
+if [ "$ENABLE_BBG" = "1" ]; then
+	want BBG y
+	unset_ok BBG_BLOCK_BOOT
+	unset_ok BBG_BLOCK_RECOVERY
+	lsm=$(cfg_val "$KOUT" LSM)
+	case "$lsm" in
+		*baseband_guard\") ok "CONFIG_LSM 結尾是 baseband_guard" ;;
+		*) warn "CONFIG_LSM 不含 baseband_guard：$lsm"; fail=1 ;;
+	esac
+fi
+# 除錯選項必須和原版一致（關掉會改結構體、破壞 KMI）
+for o in SCHED_DEBUG SCHEDSTATS PAGE_OWNER SLUB_DEBUG KFENCE KASAN_HW_TAGS DEBUG_FS; do
+	want "$o" "$(cfg_val "$STOCK_OUT" "$o")"
+done
+[ "$fail" = 0 ] || die "有選項沒有生效"
+
+step "比對設定差異（和原版）"
+python3 - "$STOCK_OUT/.config" "$KOUT/.config" "$REPORT/config-diff.txt" <<'PY'
+import re, sys
+def load(p):
+    d = {}
+    for line in open(p, encoding="utf-8", errors="replace"):
+        m = re.match(r"^CONFIG_([A-Za-z0-9_]+)=(.*)$", line)
+        if m: d[m.group(1)] = m.group(2)
+        m = re.match(r"^# CONFIG_([A-Za-z0-9_]+) is not set$", line)
+        if m: d[m.group(1)] = "n"
+    return d
+a, b = load(sys.argv[1]), load(sys.argv[2])
+# 允許變動的選項：元件本身、LTO/AutoFDO、版本字串、TCP 預設、tmpfs xattr、cmdline（rcu-lazy 開關）
+allow = re.compile(r"^(KSU(_.*)?|KPM|BBG(_.*)?|LSM|LTO(_.*)?|HAS_LTO_CLANG|AUTOFDO_CLANG|"
+                   r"LOCALVERSION|LOCALVERSION_AUTO|DEFAULT_BBR|DEFAULT_CUBIC|DEFAULT_TCP_CONG|"
+                   r"TMPFS_XATTR|TMPFS_POSIX_ACL|CMDLINE)$")
+lines, bad = [], []
+for k in sorted(set(a) | set(b)):
+    va, vb = a.get(k, "n"), b.get(k, "n")
+    if va == vb: continue
+    tag = "ok " if allow.match(k) else "BAD"
+    lines.append(f"{tag} CONFIG_{k}: {va} -> {vb}")
+    if tag == "BAD": bad.append(k)
+open(sys.argv[3], "w", encoding="utf-8").write("\n".join(lines) + "\n")
+print("\n".join(lines))
+if bad:
+    print("[x] 有預期外的設定變動：" + " ".join(bad), file=sys.stderr)
+    sys.exit(1)
+PY
+ok "設定差異都在允許範圍內"
+
+# ======================================================================
+step "編譯 Image"
+AFDO="$KSRC/android/gki/aarch64/afdo/kernel.afdo"
+[ -f "$AFDO" ] || die "找不到 AutoFDO profile：$AFDO"
+SECONDS=0
+kmake "$KSRC" "$KOUT" -j"$JOBS" CLANG_AUTOFDO_PROFILE="$AFDO" Image
+log "編譯耗時 $((SECONDS / 60)) 分 $((SECONDS % 60)) 秒"
+IMAGE="$KOUT/arch/arm64/boot/Image"
+[ -f "$IMAGE" ] || die "沒有產生 Image"
+log "Image 大小：$(du -h "$IMAGE" | cut -f1)"
+
+step "檢查編譯紀錄"
+c1_ver=$(sed -nE 's/^-- SukiSU(-Nova)? version: ([0-9]+).*/\2/p' "$LOG" | tail -n1)
+[ -n "$c1_ver" ] || die "編譯紀錄裡找不到 component1 版本號"
+case "$c1_ver" in 13000|30000) die "component1 版本號是 $c1_ver（退回預設值，代表讀不到 commit 數）" ;; esac
+log "component1 版本號：$c1_ver"
+if [ -n "$C1_EXPECT_VERSION" ] && [ "$c1_ver" != "$C1_EXPECT_VERSION" ]; then
+	warn "component1 版本號 $c1_ver 和預期的 $C1_EXPECT_VERSION 不同"
+fi
+grep -q 'using SUSFS_INLINE_HOOK' "$LOG" || die "編譯紀錄沒有 using SUSFS_INLINE_HOOK"
+ok "hook 模式：SUSFS_INLINE_HOOK"
+c2_log=$(sed -nE 's/^-- SUSFS_VERSION: (.+)$/\1/p' "$LOG" | tail -n1)
+[ -n "$c2_log" ] || die "編譯紀錄沒有 SUSFS_VERSION"
+log "component2 版本（編譯紀錄）：$c2_log"
+if [ "$ENABLE_BBG" = "1" ]; then
+	grep -q 'Baseband_guard was found in CONFIG_LSM' "$LOG" || die "編譯紀錄沒有 Baseband_guard was found in CONFIG_LSM"
+	ok "component3 已在 CONFIG_LSM 中啟用"
+fi
+
+step "確認 ThinLTO 與 AutoFDO 有套用"
+probe="$KOUT/kernel/sched/.core.o.cmd"
+[ -f "$probe" ] || die "找不到 $probe"
+grep -q -- '-flto=thin' "$probe" || die "$probe 沒有 -flto=thin"
+grep -q -- '-fprofile-sample-use=' "$probe" || die "$probe 沒有 -fprofile-sample-use"
+n_lto=$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- '-flto=thin' {} + | wc -l)
+n_fdo=$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- '-fprofile-sample-use=' {} + | wc -l)
+ok "含 -flto=thin 的 .o.cmd：$n_lto 個；含 -fprofile-sample-use 的：$n_fdo 個"
+
+step "確認版本字串"
+KRELEASE=$(kmake "$KSRC" "$KOUT" -s kernelrelease | tail -n1)
+LINUX_VERSION=$(grep -aoE "Linux version ${KVER//./\\.}[^ ]* \([^)]*\) \(.*" "$IMAGE" | head -n1 | tr -d '\000')
+[ -n "$LINUX_VERSION" ] || die "Image 裡找不到 Linux version 字串"
+log "$LINUX_VERSION"
+img_release=$(printf '%s' "$LINUX_VERSION" | awk '{print $3}')
+img_userhost=$(printf '%s' "$LINUX_VERSION" | sed -nE 's/^Linux version [^ ]+ \(([^)]*)\).*/\1/p')
+[ "$KRELEASE" = "${KVER}-${NAME}" ] || die "kernelrelease 是 $KRELEASE，不是 ${KVER}-${NAME}"
+[ "$img_release" = "${KVER}-${NAME}" ] || die "Image 裡的 uname 是 $img_release，不是 ${KVER}-${NAME}"
+[ "$img_userhost" = "${KBUILD_BUILD_USER}@${KBUILD_BUILD_HOST}" ] || die "Image 裡的 user@host 是 $img_userhost"
+ok "uname -r = $img_release"
+
+# ======================================================================
+KMI_RESULT="skipped"
+if [ "$KMI_CHECK" = "1" ]; then
+	step "KMI 比對：編譯原版內核"
+	KMI_BASE_SHA=$(resolve_ref "$KMI_BASE_REPO" "$KMI_BASE_REF")
+	KMI_MOD_SHA=$(resolve_ref "$KMI_BASE_MODULES_REPO" "$KMI_BASE_MODULES_REF")
+	log "原版內核 $KMI_BASE_REF  $KMI_BASE_SHA"
+	log "原版 modules $KMI_MOD_SHA"
+	fetch_shallow "$KMI_KSRC" "$KMI_BASE_REPO" "$KMI_BASE_SHA"
+	fetch_shallow "$KMI_SRC/sm8750-modules" "$KMI_BASE_MODULES_REPO" "$KMI_MOD_SHA"
+	gen_config "$KMI_KSRC" "$KMI_OUT"
+	SECONDS=0
+	kmake "$KMI_KSRC" "$KMI_OUT" -j"$JOBS" Image
+	log "原版編譯耗時 $((SECONDS / 60)) 分 $((SECONDS % 60)) 秒"
+
+	step "KMI 比對：vmlinux.symvers"
+	[ -f "$KOUT/vmlinux.symvers" ] || die "找不到 $KOUT/vmlinux.symvers"
+	[ -f "$KMI_OUT/vmlinux.symvers" ] || die "找不到 $KMI_OUT/vmlinux.symvers"
+	python3 - "$KMI_OUT/vmlinux.symvers" "$KOUT/vmlinux.symvers" "$REPORT" <<'PY'
+import os, re, sys
+def load(p):
+    d = {}
+    for line in open(p, encoding="utf-8"):
+        f = line.rstrip("\n").split("\t")
+        if len(f) >= 4:
+            d[f[1]] = (f[0], f[3], f[4] if len(f) > 4 else "")
+    return d
+base, ours, rep = load(sys.argv[1]), load(sys.argv[2]), sys.argv[3]
+changed = sorted(s for s in base if s in ours and base[s] != ours[s])
+missing = sorted(s for s in base if s not in ours)
+added = sorted(s for s in ours if s not in base)
+with open(os.path.join(rep, "kmi-crc-changed.txt"), "w") as fp:
+    for s in changed:
+        fp.write(f"{s}\t{base[s][0]} {base[s][1]} {base[s][2]}\t->\t{ours[s][0]} {ours[s][1]} {ours[s][2]}\n")
+with open(os.path.join(rep, "kmi-missing.txt"), "w") as fp:
+    fp.writelines(f"{s}\n" for s in missing)
+with open(os.path.join(rep, "kmi-added.txt"), "w") as fp:
+    fp.writelines(f"{s}\t{ours[s][0]}\n" for s in added)
+unexpected = [s for s in added if not s.startswith("sukisu_")]
+summary = (f"base_symbols={len(base)} ours_symbols={len(ours)} same={len(base)-len(changed)-len(missing)} "
+           f"crc_changed={len(changed)} missing={len(missing)} added={len(added)} added_unexpected={len(unexpected)}")
+open(os.path.join(rep, "kmi-summary.txt"), "w").write(summary + "\n")
+print(summary)
+for s in changed[:50]: print("  CRC 變動：" + s)
+for s in missing[:50]: print("  缺少：" + s)
+for s in added: print("  新增：" + s)
+if changed or missing:
+    print("[x] KMI 不一致：有符號 CRC 變動或不見了", file=sys.stderr); sys.exit(1)
+if unexpected:
+    print("[x] 有預期外的新增符號：" + " ".join(unexpected), file=sys.stderr); sys.exit(1)
+PY
+	KMI_RESULT="pass $(cat "$REPORT/kmi-summary.txt")"
+	ok "KMI 一致"
+fi
+
+# ======================================================================
+step "打包"
+STAMP=$(TZ="$BUILD_TZ" date +%Y%m%d-%H%M)
+FULL="${NAME}-${KVER}-${STAMP}"
+fetch_shallow "$WORK/ak3" "$AK3_REPO" "$(resolve_ref "$AK3_REPO" "$AK3_REF")"
+PKG="$WORK/pkg"
+rm -rf "$PKG"; mkdir -p "$PKG"
+cp -r "$WORK/ak3/tools" "$WORK/ak3/META-INF" "$WORK/ak3/LICENSE" "$PKG/"
+sed "s/@KVER@/$KVER/" "$ROOT/anykernel/anykernel.sh" > "$PKG/anykernel.sh"
+cp "$IMAGE" "$PKG/Image"
+# 只寫 boot：確認打包內容沒有其他分區的映像
+for f in dtbo.img dtb vendor_dlkm.img system_dlkm.img ramdisk; do
+	[ ! -e "$PKG/$f" ] || die "刷機包裡不能有 $f"
+done
+grep -qE '^BLOCK=boot;' "$PKG/anykernel.sh" || die "anykernel.sh 的 BLOCK 不是 boot"
+grep -qE '^[[:space:]]*(write_boot|flash_generic|flash_dtbo)' "$PKG/anykernel.sh" && die "anykernel.sh 不能呼叫 write_boot / flash_generic"
+ZIP="$OUT_DIR/$FULL.zip"
+(cd "$PKG" && zip -qr9 -X "$ZIP" .)
+cp "$KOUT/.config" "$OUT_DIR/$FULL.config"
+
+KSTRING=$(sed -n 's/^kernel.string=//p' "$PKG/anykernel.sh")
+cat > "$OUT_DIR/$FULL.txt" <<EOF
+# $NAME 版本資訊
+release=${KVER}-${NAME}
+build=$STAMP
+kernel_string=$KSTRING
+base_ref=$KERNEL_REF
+base=$KERNEL_SHA
+modules_ref=$MODULES_REF
+modules=$MODULES_SHA
+component1_ref=$C1_REF
+component1=$C1_SHA
+component1_main=$C1_MAIN_SHA
+component2_ref=$C2_REF
+component2=$C2_SHA
+component3_ref=$C3_REF
+component3=$C3_SHA
+component3_enabled=$ENABLE_BBG
+rcu_lazy=$ENABLE_RCU_LAZY
+kmi=$KMI_RESULT
+EOF
+
+step "命名檢查"
+nfail=0
+check_neutral "uname -r（$img_release）" "$img_release" || nfail=1
+check_neutral "user@host（$img_userhost）" "$img_userhost" || nfail=1
+check_neutral "刷機包檔名（$(basename "$ZIP")）" "$(basename "$ZIP")" || nfail=1
+check_neutral ".config 檔名" "$FULL.config" || nfail=1
+check_neutral "kernel.string（$KSTRING）" "$KSTRING" || nfail=1
+check_neutral "版本資訊 txt 內容" "$(cat "$OUT_DIR/$FULL.txt")" || nfail=1
+check_neutral "artifact / release 名稱（$FULL）" "$FULL" || nfail=1
+if unzip -Z1 "$ZIP" | grep -iE 'readme|nova|susfs|sukisu|kernelsu|ksu|baseband'; then
+	warn "刷機包裡有 README 或帶元件名稱的檔案（如上）"; nfail=1
+else
+	ok "刷機包內容檢查通過：$(unzip -Z1 "$ZIP" | grep -vc '/$') 個檔案"
+fi
+[ "$nfail" = 0 ] || die "命名檢查沒有通過"
+
+cat > "$OUT_DIR/build.env" <<EOF
+FULL_NAME=$FULL
+KVER=$KVER
+RELEASE=${KVER}-${NAME}
+ZIP=$ZIP
+EOF
+step "完成"
+log "刷機包：$ZIP"
+log "Linux version：$LINUX_VERSION"
+log "KMI：$KMI_RESULT"

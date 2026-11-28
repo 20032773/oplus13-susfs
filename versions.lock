@@ -1,0 +1,12 @@
+# 「已知正常」版本組合：USE_LOCK=1 時直接用這組 commit 編譯。
+# 實機確認能開機、功能都正常之後，把 verified 改成 yes 並填上日期。
+# 鍵名和編譯產出的版本資訊 txt 相同，可以直接把 txt 裡的對應行貼過來。
+verified=no
+verified_date=
+note=第一版（2026-11-28 建立），尚未實機確認
+base=01ee97578159bc9cb2a60f559d20510ce33add6a
+modules=95464088e045bdbe2c81d2f8e27dcfc8698a0df1
+component1=caa5113efbdc4aa56eb65bdde2aeabd83cd43a52
+component1_main=eeeb52ea7be8d8613b34142e956a5c08e8aa433c
+component2=f98f08223bbf469cc0a1542166383d253557fc32
+component3=48d9fdea643bcb41d204541400e9d8656b97a54f
