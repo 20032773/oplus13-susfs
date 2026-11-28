@@ -14,6 +14,12 @@
 #ifndef __KSU_H_KERNEL_COMPAT
 #define __KSU_H_KERNEL_COMPAT
 
+/* 3.10 compat: get_random_u32() only exists since 4.11 */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0) && !defined(get_random_u32)
+#include <linux/random.h>
+#define get_random_u32() ((u32)get_random_int())
+#endif
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION (4, 18, 0)
 #include "external/linux_overflow.h"
 #endif
