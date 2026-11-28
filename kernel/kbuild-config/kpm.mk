@@ -37,8 +37,19 @@ ksu_mnt_ns := $(shell sed -n '/struct mnt_namespace {/,/^};/p' $(srctree)/fs/mou
 ifneq ($(findstring struct ns_common,$(ksu_mnt_ns)),)
 ccflags-y += -DKSU_MNT_NS_HAS_NS=1
 endif
-ifneq ($(findstring mounts,$(ksu_mnt_ns)),)
+ifeq ($(shell sed -n '/struct mnt_namespace {/,/^};/p' $(srctree)/fs/mount.h | grep -Eq '\bmounts\b'; echo $$?),0)
 ccflags-y += -DKSU_MNT_NS_HAS_MOUNTS=1
+endif
+ifeq ($(shell sed -n '/struct mnt_namespace {/,/^};/p' $(srctree)/fs/mount.h | grep -Eq '\bseq\b'; echo $$?),0)
+ccflags-y += -DKSU_MNT_NS_HAS_SEQ=1
+endif
+ifeq ($(shell sed -n '/struct mnt_namespace {/,/^};/p' $(srctree)/fs/mount.h | grep -Eq '\bcount\b'; echo $$?),0)
+ccflags-y += -DKSU_MNT_NS_HAS_COUNT=1
+endif
+
+ksu_kprobe := $(shell sed -n '/struct kprobe {/,/^};/p' $(srctree)/include/linux/kprobes.h)
+ifneq ($(findstring fault_handler,$(ksu_kprobe)),)
+ccflags-y += -DKSU_KPROBE_HAS_FAULT_HANDLER=1
 endif
 
 ifeq ($(shell grep -q "thread_pid" $(srctree)/include/linux/sched.h; echo $$?),0)

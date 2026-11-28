@@ -50,13 +50,13 @@ DYNAMIC_STRUCT_BEGIN(mnt_namespace)
 DEFINE_MEMBER(mnt_namespace, ns)
 #endif
 DEFINE_MEMBER(mnt_namespace, root)
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+#ifdef KSU_MNT_NS_HAS_SEQ
 DEFINE_MEMBER(mnt_namespace, seq)
 #endif
 #ifdef KSU_MNT_NS_HAS_MOUNTS
 DEFINE_MEMBER(mnt_namespace, mounts)
 #endif
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+#ifdef KSU_MNT_NS_HAS_COUNT
 DEFINE_MEMBER(mnt_namespace, count)
 #endif
 DYNAMIC_STRUCT_END(mnt_namespace)
@@ -68,7 +68,7 @@ DEFINE_MEMBER(kprobe, symbol_name)
 DEFINE_MEMBER(kprobe, offset)
 DEFINE_MEMBER(kprobe, pre_handler)
 DEFINE_MEMBER(kprobe, post_handler)
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+#ifdef KSU_KPROBE_HAS_FAULT_HANDLER
 DEFINE_MEMBER(kprobe, fault_handler)
 #endif
 DEFINE_MEMBER(kprobe, flags)
