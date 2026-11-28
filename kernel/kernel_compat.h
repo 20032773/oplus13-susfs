@@ -36,6 +36,11 @@
 #define WRITE_ONCE(x, y) (*(volatile typeof(x) __may_alias *)&(x) = (typeof(x) __may_alias)(y))
 #endif
 
+/* 3.10/4.4 do not provide u64_to_user_ptr(); KPM uses the 64-bit handle ABI. */
+#ifndef u64_to_user_ptr
+#define u64_to_user_ptr(x) ((void __user *)(uintptr_t)(x))
+#endif
+
 #if LINUX_VERSION_CODE < KERNEL_VERSION(3, 14, 0) && !defined(smp_store_release)
 #define smp_store_release(p, v)	do { smp_mb(); WRITE_ONCE(*p, v); } while (0)
 #endif
@@ -358,13 +363,13 @@ struct ksu_static_key_true_false { struct static_key key; };
 #endif
 
 /*
- * KPM (extension/kpm) relies on kernel interfaces that are only supported
- * on 5.10+. Compile its call sites out entirely below that, regardless of
- * CONFIG_KPM, so 3.x/4.x/5.4 trees never pull in its headers, code or
- * runtime hooks. CPU spoof is not gated: cpu_spoof.c selects the kernel
- * ABI it needs per version and works back to 3.4.
+ * KPM (extension/kpm) relies on kernel interfaces that are supported from
+ * 3.10 onwards.  Compile its call sites out below that, regardless of
+ * CONFIG_KPM, so older trees never pull in its headers, code or runtime
+ * hooks.  CPU spoof is not gated: cpu_spoof.c selects the kernel ABI it needs
+ * per version and works back to 3.4.
  */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
 #define KSU_CAN_USE_KPM
 #endif
 

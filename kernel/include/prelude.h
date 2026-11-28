@@ -33,7 +33,11 @@
 #endif // KSU_HAS_C23
 
 // common
+#include <linux/version.h>
 #include <asm/current.h>
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 0, 0)
+#include <asm/ptrace.h>
+#endif
 #include <asm/syscall.h>
 #include <crypto/hash.h>
 /* generated/compile.h may be absent in single-target builds; include if possible */
@@ -148,18 +152,21 @@
 
 // versioned / conditional
 
-// KPM is only built on 5.10+, keep its headers out of older trees
+// KPM is built on 3.10+; only pull its headers in for that range.
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 10, 0)
+#include <linux/kprobes.h>
+#include <linux/netlink.h>
+#include <asm/ptrace.h>
+#include <../fs/mount.h>
+#endif
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
 #include <linux/elf.h>
 #include <linux/kernfs.h>
-#include <linux/kprobes.h>
 #include <linux/mm_types.h>
-#include <linux/netlink.h>
 #include <linux/set_memory.h>
 #include <asm/cacheflush.h>
 #include <asm/elf.h>
-#include <asm/ptrace.h>
-#include <../fs/mount.h>
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)

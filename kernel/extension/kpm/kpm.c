@@ -24,6 +24,9 @@ long __nocfi sukisu_kpm_bridge(unsigned long op, unsigned long a1, unsigned long
         fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate");
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi_jt");
         if (!fn) fn = (handler_t)find_kernel_symbol_exact("__arm64_sys_truncate.cfi");
+        /* 3.10 - 4.16 arm64 still exports the plain sys_* entry. */
+        if (!fn) fn = (handler_t)find_kernel_symbol_exact("sys_truncate");
+        if (!fn) fn = (handler_t)find_kernel_symbol_exact("SyS_truncate");
         if (!fn) return -EOPNOTSUPP;
         WRITE_ONCE(handler, fn);
     }

@@ -46,12 +46,16 @@ DEFINE_MEMBER(vfsmount, mnt_flags)
 DYNAMIC_STRUCT_END(vfsmount)
 
 DYNAMIC_STRUCT_BEGIN(mnt_namespace)
+#ifdef KSU_MNT_NS_HAS_NS
 DEFINE_MEMBER(mnt_namespace, ns)
+#endif
 DEFINE_MEMBER(mnt_namespace, root)
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
 DEFINE_MEMBER(mnt_namespace, seq)
 #endif
+#ifdef KSU_MNT_NS_HAS_MOUNTS
 DEFINE_MEMBER(mnt_namespace, mounts)
+#endif
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
 DEFINE_MEMBER(mnt_namespace, count)
 #endif
@@ -88,7 +92,9 @@ DYNAMIC_STRUCT_END(vm_area_struct)
 DYNAMIC_STRUCT_BEGIN(vm_operations_struct)
 DEFINE_MEMBER(vm_operations_struct, open)
 DEFINE_MEMBER(vm_operations_struct, close)
+#ifdef KSU_VM_OPS_HAS_NAME
 DEFINE_MEMBER(vm_operations_struct, name)
+#endif
 DEFINE_MEMBER(vm_operations_struct, access)
 DYNAMIC_STRUCT_END(vm_operations_struct)
 
@@ -100,7 +106,9 @@ DEFINE_MEMBER(netlink_kernel_cfg, input)
 DEFINE_MEMBER(netlink_kernel_cfg, cb_mutex)
 #endif
 DEFINE_MEMBER(netlink_kernel_cfg, bind)
+#ifdef KSU_NETLINK_CFG_HAS_UNBIND
 DEFINE_MEMBER(netlink_kernel_cfg, unbind)
+#endif
 #ifdef KSU_NETLINK_CFG_HAS_COMPARE
 DEFINE_MEMBER(netlink_kernel_cfg, compare)
 #endif
@@ -116,16 +124,23 @@ DEFINE_MEMBER(task_struct, parent)
 DEFINE_MEMBER(task_struct, group_leader)
 DEFINE_MEMBER(task_struct, mm)
 DEFINE_MEMBER(task_struct, active_mm)
+#ifdef KSU_TASK_HAS_THREAD_PID
 DEFINE_MEMBER(task_struct, thread_pid)
+#else
+/* 3.10 - 4.14 keep the PIDTYPE pid links in task_struct::pids. */
+DEFINE_MEMBER(task_struct, pids)
+#endif
 DEFINE_MEMBER(task_struct, files)
+#ifdef KSU_TASK_HAS_SECCOMP
 DEFINE_MEMBER(task_struct, seccomp)
+#endif
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 DEFINE_MEMBER(task_struct, thread_info)
 #endif
 #ifdef CONFIG_CGROUPS
 DEFINE_MEMBER(task_struct, cgroups)
 #endif
-#ifdef CONFIG_SECURITY
+#ifdef KSU_TASK_HAS_SECURITY
 DEFINE_MEMBER(task_struct, security)
 #endif
 DEFINE_MEMBER(task_struct, thread)
