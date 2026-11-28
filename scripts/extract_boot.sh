@@ -2,6 +2,7 @@
 # 從 LOS 刷機包（.zip 或 payload.bin）解出原版 boot.img，救磚用。
 #
 # 用法：scripts/extract_boot.sh <LOS 刷機包.zip | payload.bin> [輸出目錄]
+#       PARTS=boot,init_boot scripts/extract_boot.sh ...   # 一起解出其他分區（逗號分隔，預設只有 boot）
 #
 # 需要下列其中一個解包工具（腳本不會自己偷偷下載）：
 #   1. payload-dumper-go   https://github.com/ssut/payload-dumper-go （Go 單一執行檔，支援 Windows / Linux）
@@ -18,6 +19,7 @@ ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 IN=$1
 OUT=${2:-$ROOT/out/stock-boot}
 TOOLS="$ROOT/.cache/tools"
+: "${PARTS:=boot}"
 mkdir -p "$OUT" "$TOOLS"
 [ -f "$IN" ] || die "找不到 $IN"
 
@@ -78,18 +80,20 @@ for a in r.get("assets", []):
 
 if PDG=$(find_pdg); then
 	log "使用 $PDG"
-	"$PDG" -p boot -o "$OUT" "$PAYLOAD"
+	"$PDG" -p "$PARTS" -o "$OUT" "$PAYLOAD"
 elif command -v payload_dumper >/dev/null 2>&1; then
 	log "使用 payload_dumper（Python）"
-	payload_dumper --partitions boot --out "$OUT" "$PAYLOAD"
+	payload_dumper --partitions "$PARTS" --out "$OUT" "$PAYLOAD"
 else
 	warn "找不到 payload-dumper-go 或 payload_dumper"
 	download_pdg
 	PDG=$(find_pdg) || die "下載後仍找不到 payload-dumper-go"
-	"$PDG" -p boot -o "$OUT" "$PAYLOAD"
+	"$PDG" -p "$PARTS" -o "$OUT" "$PAYLOAD"
 fi
 
-[ -f "$OUT/boot.img" ] || die "沒有解出 boot.img"
-ok "原版 boot.img：$OUT/boot.img"
-sha256sum "$OUT/boot.img" 2>/dev/null || true
+for p in ${PARTS//,/ }; do
+	[ -f "$OUT/$p.img" ] || die "沒有解出 $p.img"
+	ok "原版 $p.img：$OUT/$p.img"
+	sha256sum "$OUT/$p.img" 2>/dev/null || true
+done
 echo "救磚：進 fastboot 後執行  fastboot flash boot \"$OUT/boot.img\""
