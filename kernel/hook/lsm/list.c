@@ -308,9 +308,14 @@ static void ksu_decide_inode_setxattr(bool sh_hooked)
 }
 static void ksu_decide_setprocattr(bool sh_hooked)
 {
-	if (!sh_hooked)
-		return;
-	LSM_HACK_RESTORE(setprocattr);
+	/*
+	 * Keep the LSM wrapper even when the security_context_to_sid_core
+	 * branch hook succeeded.  The branch hook is only reached by contexts
+	 * that enter the stock parser; the newline-prefixed timing payload
+	 * returns before that call.  The wrapper is the only place that can
+	 * normalize that branch.
+	 */
+	(void)sh_hooked;
 }
 
 static __init void ksu_lsm_hook_init(void)

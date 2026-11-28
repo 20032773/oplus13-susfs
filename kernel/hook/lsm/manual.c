@@ -81,9 +81,15 @@ static void ksu_decide_inode_setxattr(bool sh_hooked)
 }
 static void ksu_decide_setprocattr(bool sh_hooked)
 {
+	/*
+	 * Keep the manual setprocattr wrapper active even when the
+	 * security_context_to_sid_core branch hook is present.  The branch
+	 * hook cannot see the newline-prefixed timing payload because stock
+	 * returns before calling it.
+	 */
+	lsm_procattr_hook = true;
 	if (!sh_hooked)
 		return;
-	lsm_procattr_hook = false;
-	pr_info("LSM: security_inode_procattr unhooked!\n");
+	pr_info("LSM: keeping security_setprocattr wrapper for timing parity\n");
 }
 

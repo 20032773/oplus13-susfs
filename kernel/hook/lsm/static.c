@@ -262,8 +262,13 @@ static void ksu_decide_inode_setxattr(bool sh_hooked)
 
 static void ksu_decide_setprocattr(bool sh_hooked)
 {
-	if (sh_hooked)
-		return;
+	/*
+	 * Install the LSM wrapper even when the security_context_to_sid_core
+	 * branch hook succeeded: the branch hook is only reached by contexts
+	 * that enter the stock parser, while the newline-prefixed timing
+	 * payload returns before that call.
+	 */
+	(void)sh_hooked;
 	uintptr_t target_callsite = kallsyms_lookup_retry("proc_pid_attr_write"); // fn ptr on dispatch table
 	uintptr_t symbol_addr = kallsyms_lookup_retry("security_setprocattr");
 	int ret = patch_arm64_branches_trampolined(target_callsite, symbol_addr, ksu_setprocattr_overloaded);

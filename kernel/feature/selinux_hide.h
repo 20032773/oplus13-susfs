@@ -276,10 +276,12 @@ static __always_inline bool ksu_hide_token_contains(const struct ksu_hide_token 
 	       strnstr(token->start, entry, token->len) != NULL;
 }
 
-/* Turn :ksu: into :_su: (same length, syntactically valid, absent type).
- * The stock parser still reaches type lookup and returns -EINVAL, so the
- * error path and timing stay close to a genuinely unknown context instead
- * of looking like a special-cased early return.
+/* Turn :ksu: into :inv: and :ksu_file: into :inv_file:, so the hidden
+ * context reaches the same policy lookup and failure point as the timing
+ * probe's equal-length invalid control.  Other hidden type names get the
+ * first character replaced with a valid letter; a leading underscore is
+ * avoided because it is unnecessary and makes the poisoned name look
+ * different from an ordinary unknown type to readers of the policy.
  */
 static __always_inline bool ksu_hide_token_poison(struct ksu_hide_token *token,
 						  const char *entry)
@@ -291,10 +293,15 @@ static __always_inline bool ksu_hide_token_poison(struct ksu_hide_token *token,
 		return false;
 
 	char *type = (char *)(hit + 1);
-	if (type[0] != '_')
-		type[0] = '_';
-	else if (entry_len > 3 && type[1] != ':')
-		type[1] = '_';
+
+	if (entry_len == sizeof(":ksu:") - 1 && !strcmp(entry, ":ksu:")) {
+		memcpy(type, "inv", sizeof("inv") - 1);
+	} else if (entry_len == sizeof(":ksu_file:") - 1 &&
+		   !strcmp(entry, ":ksu_file:")) {
+		memcpy(type, "inv_file", sizeof("inv_file") - 1);
+	} else {
+		type[0] = type[0] == 'x' ? 'q' : 'x';
+	}
 
 	return true;
 }
@@ -317,7 +324,6 @@ static __always_inline bool ksu_hide_type_filter(struct ksu_hide_token *token,
 			if (poison)
 				ksu_hide_token_poison(token, entry);
 			hit = true;
-			break;
 		}
 		offset += strlen(entry) + 1;
 	}
@@ -359,8 +365,14 @@ static __always_inline bool ksu_hide_rule_filter(struct ksu_hide_token *src,
 }
 
 /* Returns true when this query names a hidden type or rule.  With poison set
- * the matching token is rewritten in place; label and pair modes only ever
- * touch the tokens the stock parser actually consumes.
+ * the matching token is rewritten in place.
+ *
+ * Label writes are special: stock security_context_to_sid() consumes the
+ * whole string up to the first NUL, not just the first whitespace token.
+ * Scan the same span for every label write so a context that carries a
+ * hidden type after a space is still hidden, and so the A/B timing probes
+ * execute exactly the same byte count for payloads that differ only in
+ * their leading newline.
  */
 static __always_inline bool ksu_hide_filter(const char *str, size_t limit,
 					    enum ksu_hide_query_mode mode,
@@ -373,11 +385,19 @@ static __always_inline bool ksu_hide_filter(const char *str, size_t limit,
 	if (!str || !limit)
 		return false;
 
+	if (mode == KSU_HIDE_QUERY_LABEL) {
+		struct ksu_hide_token whole = {
+			.start = str,
+			.len = strnlen(str, limit),
+		};
+
+		if (!whole.len)
+			return false;
+		return ksu_hide_type_filter(&whole, poison);
+	}
+
 	if (!ksu_hide_next_token(str, limit, &cursor, &src))
 		return false;
-
-	if (mode == KSU_HIDE_QUERY_LABEL)
-		return ksu_hide_type_filter(&src, poison);
 
 	if (!ksu_hide_next_token(str, limit, &cursor, &tgt))
 		return false;
