@@ -33,6 +33,8 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${C3_REF:=main}"
 : "${AK3_REPO:=https://github.com/osm0sis/AnyKernel3}"
 : "${AK3_REF:=master}"
+# 一加 13（SM8750）的 CPU 不能執行 32 位元程式，master 附的工具是 32 位元，要換成官方 arm64-tools 分支
+: "${AK3_TOOLS_REF:=arm64-tools}"
 : "${MANAGER_UAPI:=6}"
 : "${ENABLE_BBG:=1}"
 : "${ENABLE_RCU_LAZY:=0}"
@@ -581,6 +583,21 @@ fetch_shallow "$WORK/ak3" "$AK3_REPO" "$(resolve_ref "$AK3_REPO" "$AK3_REF")"
 PKG="$WORK/pkg"
 rm -rf "$PKG"; mkdir -p "$PKG"
 cp -r "$WORK/ak3/tools" "$WORK/ak3/META-INF" "$WORK/ak3/LICENSE" "$PKG/"
+AK3_TOOLS_SHA=$(resolve_ref "$AK3_REPO" "$AK3_TOOLS_REF")
+fetch_shallow "$WORK/ak3-tools" "$AK3_REPO" "$AK3_TOOLS_SHA"
+log "AnyKernel3 工具：$AK3_TOOLS_REF $AK3_TOOLS_SHA"
+for f in "$WORK/ak3-tools"/*; do
+	[ -f "$f" ] || continue
+	cp -f "$f" "$PKG/tools/$(basename "$f")"
+done
+# 每個執行檔都必須是 64 位元 AArch64（ELF class 2、machine 0xb7）
+for f in "$PKG"/tools/*; do
+	[ "$(head -c4 "$f" | od -An -c | tr -d ' ')" = '177ELF' ] || continue
+	cls=$(od -An -tu1 -j4 -N1 "$f" | tr -d ' ')
+	mach=$(od -An -tu2 -j18 -N2 --endian=little "$f" | tr -d ' ')
+	[ "$cls" = 2 ] && [ "$mach" = 183 ] || die "tools/$(basename "$f") 不是 64 位元 AArch64（class=$cls machine=$mach）"
+done
+ok "刷機包工具都是 64 位元 AArch64"
 sed "s/@KVER@/$KVER/" "$ROOT/anykernel/anykernel.sh" > "$PKG/anykernel.sh"
 cp "$IMAGE" "$PKG/Image"
 # 只寫 boot：確認打包內容沒有其他分區的映像
@@ -612,6 +629,7 @@ component3_ref=$C3_REF
 component3=$C3_SHA
 component3_enabled=$ENABLE_BBG
 rcu_lazy=$ENABLE_RCU_LAZY
+anykernel_tools=$AK3_TOOLS_SHA
 kmi=$KMI_RESULT
 EOF
 
