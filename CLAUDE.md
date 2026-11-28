@@ -22,7 +22,8 @@ root、su、ksu、kernelsu、sukisu、nova、susfs、magisk、hide：
 - 刷機包：`minatooplus13-<內核版本>-<YYYYMMDD-HHMM>.zip`，同名 .config 與 .txt
 - txt 只用中性代稱，只記 ref 和 commit，不寫專案名稱和網址
 - workflow / job / step / artifact / release / tag 名稱、README、commit 訊息（用「內核編譯專案」「元件」這類詞）
-- 元件鏡像 repo：minatooplus13-c1、minatooplus13-c2（私人）
+- 元件鏡像：放在本專案私人 repo 的分支 mirror/c1/<分支>、mirror/c2/<分支>（2026-11-28 使用者選擇，取代原本的獨立 repo minatooplus13-c1；
+  原因是 Actions 的 GITHUB_TOKEN 讀不到其他私人 repo，獨立 repo 需要另建 fine-grained token。舊的 minatooplus13-c1 repo 已不使用）
 
 例外：編譯腳本與設定檔本來就要寫出元件網址和設定名稱（CONFIG_KSU 等），所以 repo 都是私人的。
 不要為了改名去改元件內部的程式碼、字串或識別名稱（會讓管理器不相容）。
@@ -60,7 +61,8 @@ build.sh 會自動檢查 uname、user@host、zip 檔名、kernel.string、txt �
 
 ## component1 版本選擇規則（2026-11-28 實測）
 - 自架站 https://git.zako.shirkneko.top:20004/shirkneko/SukiSU 可從使用者電腦連線（約 2 秒），但 Actions 不直接連：
-  一律由 scripts/sync_components.sh 鏡像到私人 repo minatooplus13-c1。
+  一律由 scripts/sync_components.sh 鏡像到本專案的 mirror/c1/* 分支（builtin、builtin-old、main）。build.sh 只抓這組分支並去掉前綴，
+  所以 KernelSU/ 裡看到的是 origin/builtin、origin/main，本地 main = mirror/c1/main。
 - 自架站分支（2026-11-28）：
   - main b7e3fdd5（4112 commit）：LKM 線，kernel/Kconfig 沒有 KSU_SUSFS。tag v3.0.0-r1 = 39feda0c（11-21，4062 commit）在 main 上 → 不能用。
   - builtin caa5113e（11-28）：其實是 GitHub 鏡像 builtin-new 那條線的延續（setup.sh 的 clone 網址還寫 builtin-new），

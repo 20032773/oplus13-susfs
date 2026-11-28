@@ -2,8 +2,9 @@
 # 元件鏡像同步（在你的電腦上執行，需要 git 與已登入的 gh）。
 #
 # component1：從自架站（優先）或 GitHub 鏡像抓指定分支，連同完整歷史與 main 分支，
-#             推到私人 repo <你的帳號>/minatooplus13-c1。
-# component2：SYNC_C2=1 時，推到私人 repo <你的帳號>/minatooplus13-c2。
+#             推到本專案私人 repo <你的帳號>/minatooplus13 的 mirror/c1/<分支> 分支。
+# component2：SYNC_C2=1 時，推到同一個 repo 的 mirror/c2/<分支> 分支。
+# 放在同一個 repo 裡，Actions 用內建的 GITHUB_TOKEN 就讀得到，不需要另外建 token。
 #
 # 常用：
 #   scripts/sync_components.sh                          # 預設：builtin + builtin-old，main 停在管理器 35100 對應的 commit
@@ -25,11 +26,12 @@ ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 : "${C1_MAIN_REF:=}"
 MANAGER_VERSION=${MANAGER_VERSION-35100}  # 設成空字串 = main 跟最新
 : "${MANAGER_UAPI:=6}"
-: "${C1_MIRROR:=minatooplus13-c1}"
+: "${MIRROR_REPO:=minatooplus13}"     # 鏡像放在哪個 repo（預設就是本專案）
+: "${C1_PREFIX:=mirror/c1/}"
 : "${SYNC_C2:=0}"
 : "${C2_SOURCE:=https://gitlab.com/simonpunk/susfs4ksu.git}"
 : "${C2_REFS:=gki-android15-6.6}"
-: "${C2_MIRROR:=minatooplus13-c2}"
+: "${C2_PREFIX:=mirror/c2/}"
 : "${CACHE:=$ROOT/.cache/mirror}"
 : "${SOURCE_TIMEOUT:=60}"
 export GIT_TERMINAL_PROMPT=0
@@ -96,7 +98,7 @@ for ref in $C1_REFS; do
 	fi
 	ok "$ref → $(git -C "$D" log -1 --format='%h %cs %s' "$sha")  UAPI=$uapi  有 KSU_SUSFS"
 	git -C "$D" show-ref -q --verify "refs/heads/$ref" || warn "$ref 是 tag，鏡像裡會以同名分支保存"
-	PUSH_SPECS+=("+$sha:refs/heads/$ref")
+	PUSH_SPECS+=("+$sha:refs/heads/$C1_PREFIX$ref")
 	[ -n "$FIRST_REF" ] || { FIRST_REF=$ref; FIRST_SHA=$sha; }
 done
 
@@ -131,26 +133,19 @@ fi
 MAIN_COUNT=$(git -C "$D" rev-list --count "$MAIN_SHA")
 SHOW_VERSION=$(c1_calc_version "$vb" "$vs" "$vo" "$MAIN_COUNT")
 ok "main → $(git -C "$D" log -1 --format='%h %cs %s' "$MAIN_SHA")（commit 數 $MAIN_COUNT，內核顯示版本號 $SHOW_VERSION）"
-PUSH_SPECS+=("+$MAIN_SHA:refs/heads/$C1_MAIN_BRANCH")
+PUSH_SPECS+=("+$MAIN_SHA:refs/heads/$C1_PREFIX$C1_MAIN_BRANCH")
 
-step "component1：推送到 $GH_OWNER/$C1_MIRROR"
-ensure_repo "$C1_MIRROR"
-URL="https://github.com/$GH_OWNER/$C1_MIRROR.git"
+step "component1：推送到 $GH_OWNER/$MIRROR_REPO（${C1_PREFIX}*）"
+ensure_repo "$MIRROR_REPO"
+URL="https://github.com/$GH_OWNER/$MIRROR_REPO.git"
 gpush -C "$D" push -q --force "$URL" "${PUSH_SPECS[@]}"
-# 只推版本 tag（v*），讓 git describe 能用
-mapfile -t VTAGS < <(git -C "$D" for-each-ref --format='%(refname)' 'refs/tags/v*')
-if [ ${#VTAGS[@]} -gt 0 ]; then
-	TAG_SPECS=(); for t in "${VTAGS[@]}"; do TAG_SPECS+=("+$t:$t"); done
-	gpush -C "$D" push -q --force "$URL" "${TAG_SPECS[@]}"
-fi
-gh repo edit "$GH_OWNER/$C1_MIRROR" --default-branch "$C1_MAIN_BRANCH" >/dev/null 2>&1 || true
 ok "推送完成"
 
 step "component1：同步結果"
-printf '%-12s %-42s %-6s %s\n' "ref" "commit" "UAPI" "說明"
+printf '%-24s %-42s %-6s %s\n' "分支" "commit" "UAPI" "說明"
 for spec in "${PUSH_SPECS[@]}"; do
 	s=${spec#+}; sha=${s%%:*}; r=${s#*:refs/heads/}
-	printf '%-12s %-42s %-6s %s\n' "$r" "$sha" "$(c1_uapi_version "$D" "$sha")" "$(git -C "$D" log -1 --format='%cs %s' "$sha" | cut -c1-60)"
+	printf '%-24s %-42s %-6s %s\n' "$r" "$sha" "$(c1_uapi_version "$D" "$sha")" "$(git -C "$D" log -1 --format='%cs %s' "$sha" | cut -c1-60)"
 done
 echo "推算的內核版本號：$SHOW_VERSION（$vb + $MAIN_COUNT $vs $vo）"
 
@@ -161,10 +156,10 @@ if [ "$SYNC_C2" = "1" ]; then
 	SPECS2=()
 	for ref in $C2_REFS; do
 		sha=$(git -C "$D2" rev-parse --verify "refs/heads/$ref^{commit}") || die "component2 來源沒有 $ref"
-		SPECS2+=("+$sha:refs/heads/$ref")
+		SPECS2+=("+$sha:refs/heads/$C2_PREFIX$ref")
 		ok "$ref → $(git -C "$D2" log -1 --format='%h %cs %s' "$sha")"
 	done
-	ensure_repo "$C2_MIRROR"
-	gpush -C "$D2" push -q --force "https://github.com/$GH_OWNER/$C2_MIRROR.git" "${SPECS2[@]}"
-	ok "component2 推送完成：$GH_OWNER/$C2_MIRROR"
+	ensure_repo "$MIRROR_REPO"
+	gpush -C "$D2" push -q --force "https://github.com/$GH_OWNER/$MIRROR_REPO.git" "${SPECS2[@]}"
+	ok "component2 推送完成：$GH_OWNER/$MIRROR_REPO（${C2_PREFIX}*）"
 fi

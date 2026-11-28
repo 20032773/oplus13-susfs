@@ -56,7 +56,9 @@ permissions:
 env:
   KERNEL_REPO: ${{ vars.KERNEL_REPO }}
   MODULES_REF: ${{ vars.MODULES_REF }}
-  C1_REPO: ${{ vars.C1_REPO || format('https://github.com/{0}/minatooplus13-c1.git', github.repository_owner) }}
+  C1_REPO: ${{ vars.C1_REPO || format('https://github.com/{0}.git', github.repository) }}
+  C1_PREFIX: ${{ vars.C1_PREFIX || 'mirror/c1/' }}
+  C2_PREFIX: ${{ vars.C2_PREFIX }}
   C2_REPO: ${{ vars.C2_REPO }}
   KMI_BASE_REPO: ${{ vars.KMI_BASE_REPO }}
   MANAGER_UAPI: ${{ vars.MANAGER_UAPI }}
@@ -76,7 +78,7 @@ jobs:
         id: refs
         if: github.event_name == 'schedule'
         env:
-          TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          TOKEN: ${{ vars.C1_REPO != '' && secrets.MIRROR_TOKEN || github.token }}
         run: |
           set -euo pipefail
           export GIT_TERMINAL_PROMPT=0
@@ -85,8 +87,8 @@ jobs:
             auth=(-c "http.https://github.com/${{ github.repository_owner }}/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)")
           fi
           base=$(git ls-remote "${KERNEL_REPO:-https://github.com/LineageOS/android_kernel_oneplus_sm8750}" refs/heads/lineage-24.0 | cut -f1)
-          c1=$(git "${auth[@]}" ls-remote "$C1_REPO" refs/heads/builtin | cut -f1)
-          c2=$(git "${auth[@]}" ls-remote "${C2_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}" refs/heads/gki-android15-6.6 | cut -f1)
+          c1=$(git "${auth[@]}" ls-remote "$C1_REPO" "refs/heads/${C1_PREFIX}builtin" | cut -f1)
+          c2=$(git "${auth[@]}" ls-remote "${C2_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}" "refs/heads/${C2_PREFIX}gki-android15-6.6" | cut -f1)
           [ -n "$base" ] && [ -n "$c1" ] && [ -n "$c2" ] || { echo "讀不到某個來源的 commit"; exit 1; }
           echo "base=$base component1=$c1 component2=$c2"
           echo "key=seen-$(printf '%s %s %s' "$base" "$c1" "$c2" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
@@ -206,7 +208,7 @@ jobs:
 
       - name: 執行編譯腳本
         env:
-          GIT_AUTH_TOKEN: ${{ secrets.MIRROR_TOKEN }}
+          GIT_AUTH_TOKEN: ${{ vars.C1_REPO != '' && secrets.MIRROR_TOKEN || github.token }}
           CLANG_DIR: ${{ github.workspace }}/.cache/clang-r563880c
           OUT_DIR: ${{ github.workspace }}/out
         run: bash scripts/build.sh

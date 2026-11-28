@@ -21,7 +21,10 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${KERNEL_REF:=lineage-24.0}"            # 分支、tag、完整或縮寫 commit 都可以
 : "${MODULES_REPO:=$LOS_MODULES_REPO}"
 : "${MODULES_REF:=lineage-24.0}"
-: "${C1_REPO:=https://github.com/20032773/minatooplus13-c1.git}"
+: "${C1_REPO:=https://github.com/20032773/minatooplus13.git}"
+: "${C1_PREFIX:=mirror/c1/}"               # 鏡像分支前綴；C1_REPO 改成獨立鏡像 repo 時設成 none
+[ "$C1_PREFIX" = none ] && C1_PREFIX=""
+: "${C2_PREFIX:=}"                         # component2 也放在本專案時設成 mirror/c2/
 : "${C1_REF:=builtin}"
 : "${C1_MAIN_BRANCH:=main}"                # 版本號以這個分支的 commit 數計算
 : "${C2_REPO:=https://gitlab.com/simonpunk/susfs4ksu.git}"
@@ -119,7 +122,7 @@ setup_git_auth() {
 				python3 -c 'import json,sys
 d=json.load(sys.stdin)
 print("\n".join("      " + r["full_name"] + (" (private)" if r.get("private") else "") for r in d) if isinstance(d, list) and d else "      （沒有）")' || true
-			die "token 讀不到 $repo：Repository access 要勾這個 repo、Contents 要 Read-only"
+			die "token 讀不到 $repo（用獨立鏡像 repo 時，fine-grained token 的 Repository access 要勾這個 repo、Contents 要 Read-only）"
 			;;
 		*) warn "無法確認 token（HTTP $code），繼續嘗試" ;;
 	esac
@@ -162,13 +165,15 @@ setup_clang() {
 }
 
 # --------------------------------- git ---------------------------------
-# resolve_ref <repo> <ref> → 完整 40 碼 commit
+# resolve_ref <repo> <ref> [分支前綴] → 完整 40 碼 commit
+# 有前綴時（例如 mirror/c1/），分支名稱先找「前綴+ref」
 resolve_ref() {
-	local repo=$1 ref=$2 out sha="" owner name
+	local repo=$1 ref=$2 prefix=${3:-} out sha="" owner name
 	if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then echo "$ref"; return 0; fi
-	out=$(git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}") ||
+	out=$(git ls-remote "$repo" "refs/heads/$prefix$ref" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}") ||
 		die "git ls-remote 失敗：$repo"
-	sha=$(awk -v r="refs/tags/$ref^{}" '$2==r{print $1}' <<<"$out")
+	[ -n "$prefix" ] && sha=$(awk -v r="refs/heads/$prefix$ref" '$2==r{print $1}' <<<"$out")
+	[ -n "$sha" ] || sha=$(awk -v r="refs/tags/$ref^{}" '$2==r{print $1}' <<<"$out")
 	[ -n "$sha" ] || sha=$(awk -v r="refs/tags/$ref" '$2==r{print $1}' <<<"$out")
 	[ -n "$sha" ] || sha=$(awk -v r="refs/heads/$ref" '$2==r{print $1}' <<<"$out")
 	if [ -z "$sha" ] && [[ $ref =~ ^[0-9a-f]{7,39}$ ]] && [[ $repo =~ ^https://github\.com/([^/]+)/([^/]+)$ ]]; then
@@ -203,11 +208,17 @@ fetch_shallow() {
 	git -C "$dir" reset -q --hard "$sha"
 }
 
-# fetch_full <目錄> <repo>：完整 clone（保留歷史與所有分支）
+# fetch_full <目錄> <repo> [分支前綴]：完整歷史；有前綴時只抓「前綴*」分支並去掉前綴
+# （例如 mirror/c1/main → origin/main）
 fetch_full() {
-	local dir=$1 repo=$2
-	rm -rf "$dir"
-	git clone -q --no-checkout "$repo" "$dir"
+	local dir=$1 repo=$2 prefix=${3:-}
+	rm -rf "$dir"; mkdir -p "$dir"
+	git -C "$dir" init -q
+	git -C "$dir" remote add origin "$repo"
+	# 之後元件 setup.sh 裡的 git pull 也只會碰到同一組分支
+	git -C "$dir" config remote.origin.fetch "+refs/heads/$prefix*:refs/remotes/origin/*"
+	git -C "$dir" fetch -q origin
+	[ -n "$prefix" ] || git -C "$dir" fetch -q origin '+refs/tags/*:refs/tags/*'
 }
 
 # --------------------------------- 設定 ---------------------------------
@@ -262,8 +273,8 @@ if [ "$USE_LOCK" = "1" ]; then
 else
 	KERNEL_SHA=$(resolve_ref "$KERNEL_REPO" "$KERNEL_REF")
 	MODULES_SHA=$(resolve_ref "$MODULES_REPO" "$MODULES_REF")
-	C1_SHA=$(resolve_ref "$C1_REPO" "$C1_REF")
-	C2_SHA=$(resolve_ref "$C2_REPO" "$C2_REF")
+	C1_SHA=$(resolve_ref "$C1_REPO" "$C1_REF" "$C1_PREFIX")
+	C2_SHA=$(resolve_ref "$C2_REPO" "$C2_REF" "$C2_PREFIX")
 	C3_SHA=$(resolve_ref "$C3_REPO" "$C3_REF")
 fi
 if [ -z "$KMI_BASE_REF" ]; then
@@ -292,7 +303,7 @@ gen_config "$KSRC" "$STOCK_OUT"
 
 # ======================================================================
 step "component1：下載並檢查 UAPI"
-fetch_full "$KSRC/KernelSU" "$C1_REPO"
+fetch_full "$KSRC/KernelSU" "$C1_REPO" "$C1_PREFIX"
 git -C "$KSRC/KernelSU" checkout -q --detach "$C1_SHA"
 if [ -z "$C1_MAIN_SHA" ]; then
 	C1_MAIN_SHA=$(git -C "$KSRC/KernelSU" rev-parse "origin/$C1_MAIN_BRANCH")

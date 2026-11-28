@@ -23,17 +23,10 @@
 
 ## 第一次設定
 
-1. 建立讀取鏡像用的 token（fine-grained personal access token）
-   - GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token
-   - Repository access：Only select repositories → 選 `minatooplus13-c1`（有建 `minatooplus13-c2` 的話也選）
-   - Permissions → Repository permissions → Contents：Read-only（Metadata 會自動變成 Read-only），其他都不要給
-   - 有效期限自己決定，到期後要重建
-2. 存成本專案的 secret：
-   ```
-   gh secret set MIRROR_TOKEN -R <帳號>/minatooplus13
-   ```
-   （指令會等你貼上 token，不會留在命令列紀錄裡）
-3. 選用的 repo variables（不設就用預設值）：
+元件鏡像放在本專案 repo 的 `mirror/c1/*`（以及選用的 `mirror/c2/*`）分支，Actions 用內建的 `GITHUB_TOKEN` 就讀得到，**不需要另外建 token**。
+執行一次 `scripts/sync_components.sh`（見下方）就可以開始編譯。
+
+選用的 repo variables（不設就用預設值）：
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
@@ -43,15 +36,17 @@
 | `MANAGER_UAPI` | `6` | 管理器的 UAPI 版本 |
 | `KERNEL_REPO` | LOS 官方內核 | 改用自己的內核 fork 時設定 |
 | `MODULES_REF` | `lineage-24.0` | modules 的 ref |
-| `C1_REPO` | `https://github.com/<帳號>/minatooplus13-c1.git` | component1 鏡像 |
-| `C2_REPO` | 上游 | Actions 抓不到上游時改成 `https://github.com/<帳號>/minatooplus13-c2.git` |
+| `C1_REPO` | 本專案 repo | component1 鏡像所在的 repo（改用獨立私人 repo 時要另外設 `MIRROR_TOKEN` secret，並把 `C1_PREFIX` 設成 `none`） |
+| `C1_PREFIX` | `mirror/c1/` | component1 鏡像分支的前綴 |
+| `C2_REPO` | 上游 | Actions 抓不到上游時：`SYNC_C2=1` 同步後，改成本專案 repo 網址 |
+| `C2_PREFIX` | 空白 | 搭配上一項設成 `mirror/c2/` |
 | `KMI_BASE_REPO` | LOS 官方內核 | KMI 比對用的原版內核 |
 
 設定方式：`gh variable set KBUILD_BUILD_USER -b 你的名字 -R <帳號>/minatooplus13`
 
 ## 同步元件
 
-Actions 不直接連 component1 的自架站，改從私人鏡像 `minatooplus13-c1` 抓。在自己電腦上（Git Bash）執行：
+Actions 不直接連 component1 的自架站，改從本專案的 `mirror/c1/*` 分支抓。在自己電腦上（Git Bash）執行：
 
 ```bash
 scripts/sync_components.sh                         # 同步預設分支，main 停在管理器 35100 對應的 commit
@@ -81,7 +76,7 @@ gh run download <run-id> -R <帳號>/minatooplus13 -D out/run-<run-id>
 | 選項 | 預設 | 說明 |
 | --- | --- | --- |
 | `kernel_ref` | `lineage-24.0` | 分支、tag、完整或 12 碼縮寫 commit（`cat /proc/version` 裡 `-g` 後面那段） |
-| `c1_ref` | `builtin` | component1 鏡像裡的分支或 commit |
+| `c1_ref` | `builtin` | component1 鏡像分支名稱（不含 `mirror/c1/` 前綴）或 commit |
 | `c2_ref` | `gki-android15-6.6` | component2 的 ref |
 | `c3_ref` | `main` | component3 的 ref |
 | `kmi_check` | 開 | KMI 比對（另外編一份原版內核） |
