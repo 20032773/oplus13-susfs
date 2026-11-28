@@ -294,6 +294,19 @@ static __always_inline bool ksu_hide_token_poison(struct ksu_hide_token *token,
 
 	char *type = (char *)(hit + 1);
 
+#ifdef CONFIG_KSU_SUSFS
+	/*
+	 * Keep the pre-timing-fix poison target on the SUSFS inline-hook path.
+	 * The SUSFS parser has its own copy of string_to_context_struct(), and
+	 * a policy-defined "inv" type would turn the poisoned context into a
+	 * valid one there.  The old "_su"/"_su_file" spelling is deliberately
+	 * not a legal SELinux type and is guaranteed to fail stock parsing.
+	 */
+	if (type[0] != '_')
+		type[0] = '_';
+	else if (entry_len > 3 && type[1] != ':')
+		type[1] = '_';
+#else
 	if (entry_len == sizeof(":ksu:") - 1 && !strcmp(entry, ":ksu:")) {
 		memcpy(type, "inv", sizeof("inv") - 1);
 	} else if (entry_len == sizeof(":ksu_file:") - 1 &&
@@ -302,6 +315,7 @@ static __always_inline bool ksu_hide_token_poison(struct ksu_hide_token *token,
 	} else {
 		type[0] = type[0] == 'x' ? 'q' : 'x';
 	}
+#endif
 
 	return true;
 }
@@ -324,6 +338,14 @@ static __always_inline bool ksu_hide_type_filter(struct ksu_hide_token *token,
 			if (poison)
 				ksu_hide_token_poison(token, entry);
 			hit = true;
+#ifdef CONFIG_KSU_SUSFS
+			/*
+			 * Full-list scanning was added only to make the non-SUSFS
+			 * timing pair do identical work.  SUSFS has no KSU context
+			 * parser hook, so preserve the old early-exit there.
+			 */
+			break;
+#endif
 		}
 		offset += strlen(entry) + 1;
 	}
@@ -385,6 +407,19 @@ static __always_inline bool ksu_hide_filter(const char *str, size_t limit,
 	if (!str || !limit)
 		return false;
 
+#ifdef CONFIG_KSU_SUSFS
+	/*
+	 * The SUSFS inline path never reaches the KSU context parser hook,
+	 * so keep the stock-token behavior there and avoid changing the
+	 * setprocattr/setxattr filter semantics of that backend.
+	 */
+	if (mode == KSU_HIDE_QUERY_LABEL) {
+		struct ksu_hide_token label;
+		if (!ksu_hide_next_token(str, limit, &cursor, &label))
+			return false;
+		return ksu_hide_type_filter(&label, poison);
+	}
+#else
 	if (mode == KSU_HIDE_QUERY_LABEL) {
 		struct ksu_hide_token whole = {
 			.start = str,
@@ -395,6 +430,7 @@ static __always_inline bool ksu_hide_filter(const char *str, size_t limit,
 			return false;
 		return ksu_hide_type_filter(&whole, poison);
 	}
+#endif
 
 	if (!ksu_hide_next_token(str, limit, &cursor, &src))
 		return false;

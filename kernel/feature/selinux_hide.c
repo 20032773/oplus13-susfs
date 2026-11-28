@@ -61,6 +61,7 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
 	if (!str || !str[0])
 		return 0;
 
+#ifndef CONFIG_KSU_SUSFS
 	/*
 	 * A leading newline makes stock selinux_setprocattr() skip context
 	 * parsing and reach the sid == 0 abort after prepare_creds().  Paired
@@ -68,13 +69,17 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
 	 * A is an invalid type that goes through security_context_to_sid().
 	 * The two stock branches do not have the same cost, so pad the
 	 * newline-prefixed branch, which cannot succeed, to keep the pair from
-	 * exposing a stable A-slower direction.  This runs before the filter
-	 * because a newline-prefixed context is never parsed or applied.
+	 * exposing a stable A-slower direction.
+	 *
+	 * Skip this on the SUSFS inline path: SUSFS owns the setprocattr
+	 * dispatch there and this pad is not part of its stock-equivalence
+	 * contract.
 	 */
 	if (str[0] == '\n') {
 		udelay(2);
 		return 0;
 	}
+#endif
 
 	if (!ksu_hide_filter(str, size, KSU_HIDE_QUERY_LABEL, true))
 		return 0;
