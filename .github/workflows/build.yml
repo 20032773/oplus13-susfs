@@ -180,8 +180,26 @@ jobs:
           sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio zip unzip gawk lld dwarves >/dev/null
           pahole --version
 
-      - name: 快取 Clang
-        uses: actions/cache@v4
+      - name: 還原 Clang 快取
+        id: clang-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/clang-r563880c
+          key: clang-r563880c-v1
+
+      - name: 下載 Clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache/clang-r563880c
+          curl -fsSL --retry 3 --retry-delay 10 -o /tmp/clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android16-qpr2-release/clang-r563880c.tar.gz"
+          tar -xzf /tmp/clang.tar.gz -C .cache/clang-r563880c
+          rm -f /tmp/clang.tar.gz
+          .cache/clang-r563880c/bin/clang --version | head -n1
+
+      - name: 儲存 Clang 快取
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
           path: .cache/clang-r563880c
           key: clang-r563880c-v1

@@ -94,6 +94,18 @@ setup_git_auth() {
 	export GIT_CONFIG_KEY_0="http.https://github.com/${owner}/.extraheader"
 	GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GIT_AUTH_TOKEN" | base64 | tr -d '\n')"
 	export GIT_CONFIG_VALUE_0
+	# 診斷 token 能不能讀 component1 鏡像（只印 HTTP 狀態，不印 token）
+	local repo code
+	repo=$(printf '%s' "$C1_REPO" | sed -nE 's#^https://github\.com/([^/]+/[^/]+)$#\1#p')
+	repo=${repo%.git}
+	code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 \
+		-H "Authorization: Bearer $GIT_AUTH_TOKEN" "https://api.github.com/repos/$repo" || echo 000)
+	case "$code" in
+		200) ok "token 可以讀取 $repo" ;;
+		401) die "token 無效或已過期（HTTP 401）：請重建 token 並重設 MIRROR_TOKEN" ;;
+		403|404) die "token 讀不到 $repo（HTTP $code）：建立 token 時 Resource owner 要選你的帳號、Repository access 要勾這個 repo、Contents 要 Read-only" ;;
+		*) warn "無法確認 token（HTTP $code），繼續嘗試" ;;
+	esac
 }
 
 setup_shim() {
@@ -118,7 +130,7 @@ setup_clang() {
 	if [ ! -x "$CLANG_DIR/bin/clang" ]; then
 		log "下載 Clang：$CLANG_URL"
 		mkdir -p "$CLANG_DIR"
-		curl -fL --retry 3 --retry-delay 10 -o "$WORK/clang.tar.gz" "$CLANG_URL"
+		curl -fsSL --retry 3 --retry-delay 10 -o "$WORK/clang.tar.gz" "$CLANG_URL"
 		tar -xzf "$WORK/clang.tar.gz" -C "$CLANG_DIR"
 		rm -f "$WORK/clang.tar.gz"
 	fi
@@ -137,7 +149,7 @@ setup_clang() {
 resolve_ref() {
 	local repo=$1 ref=$2 out sha="" owner name
 	if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then echo "$ref"; return 0; fi
-	out=$(git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}" 2>/dev/null) ||
+	out=$(git ls-remote "$repo" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}") ||
 		die "git ls-remote 失敗：$repo"
 	sha=$(awk -v r="refs/tags/$ref^{}" '$2==r{print $1}' <<<"$out")
 	[ -n "$sha" ] || sha=$(awk -v r="refs/tags/$ref" '$2==r{print $1}' <<<"$out")
