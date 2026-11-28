@@ -61,12 +61,9 @@ static __always_inline int ksu_hide_setprocattr_inline(const char *name, void *v
 	if (!str || !str[0])
 		return 0;
 
-	if (!ksu_should_destroy_context(str, size, true))
+	if (!ksu_hide_filter(str, size, KSU_HIDE_QUERY_LABEL, true))
 		return 0;
-	
-	pr_info_ratelimited("selinux_hide: setprocattr: destroy: %.*s\n", size, str);
-	replace_after_second_colon((char *)str, size);
-	do_useless_alloc(size);
+
 	return 0;
 }
 
@@ -98,24 +95,9 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 	if (!str || !str[0])
 		return 0;
 
-	if (!ksu_should_destroy_context(str, size, true))
+	if (!ksu_hide_filter(str, size, KSU_HIDE_QUERY_LABEL, true))
 		return 0;
 
- // this is wrong, this just fucks up ratelimit, rethink later, also better to catch in userspace
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 5, 0) && defined(CONFIG_AUDIT)
-	for (int i = 0; i < 16; i++) {
-		struct audit_buffer *ab = audit_log_start(audit_context(), GFP_ATOMIC, AUDIT_SELINUX_ERR);
-		if (!i) {
-			audit_log_format(ab, "op=setxattr invalid_context=");
-			audit_log_n_untrustedstring(ab, str, size);
-		} else
-			audit_log_format(ab, "");
-		audit_log_end(ab);
-	}
-#endif
-	// destroy
-	pr_info_ratelimited("selinux_hide: inode_setxattr: destroy: %.*s\n", size, str);
-	replace_after_second_colon((char *)str, size);
 	return 0;
 }
 
@@ -123,6 +105,11 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 static ssize_t (*selinux_transaction_write_fn)(struct file *file, const char __user *buf, size_t size, loff_t *pos) __read_mostly = nullptr;
 static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const char __user *buf, size_t size, loff_t *pos)
 {
+	bool hidden = false;
+	char *kbuf = NULL;
+	enum ksu_hide_query_mode mode;
+	const char *name = file->f_path.dentry->d_name.name;
+
 	if (unlikely(!ksu_selinux_hide_enabled))
 		goto skip_destroy;
 
@@ -132,55 +119,74 @@ static __nocfi ssize_t ksu_selinux_transaction_write(struct file *file, const ch
 	if (current_uid().val < 10000)
 		goto skip_destroy;
 
-#define SEL_CONTEXT 5
-#define SEL_ACCESS 6
-	ino_t ino = file_inode(file)->i_ino;
-	if (ino != SEL_CONTEXT && ino != SEL_ACCESS)
+	if (!strcmp(name, "context"))
+		mode = KSU_HIDE_QUERY_LABEL;
+	else if (!strcmp(name, "access"))
+		mode = KSU_HIDE_QUERY_ACCESS;
+	else if (!strcmp(name, "create") || !strcmp(name, "relabel") ||
+		 !strcmp(name, "user") || !strcmp(name, "member"))
+		mode = KSU_HIDE_QUERY_PAIR;
+	else
 		goto skip_destroy;
 
-	// two cachelines
-	char kbuf[128];
-	size_t len = (size < 128) ? size : 127;
-
-	if (!!copy_from_user(kbuf, buf, len))
+	if (!size || size > SIMPLE_TRANSACTION_LIMIT - 1)
 		goto skip_destroy;
 
-	kbuf[len] = '\0';
-	if (ksu_should_destroy_context(kbuf, len, false)) {
-		pr_info_ratelimited("selinux_hide: selinux_transaction_write: destroy: %s \n", kbuf);
-		// buf = (const char __user *)current->mm->start_stack;
-		do_useless_alloc(len);
-		return -EINVAL;
+	kbuf = kmalloc(size + 1, GFP_KERNEL);
+	if (!kbuf)
+		goto skip_destroy;
+
+	if (copy_from_user(kbuf, buf, size)) {
+		kfree(kbuf);
+		kbuf = NULL;
+		goto skip_destroy;
+	}
+	kbuf[size] = '\0';
+	hidden = ksu_hide_filter(kbuf, size, mode, true);
+
+	/*
+	 * Run the stock write even when the query is hidden: it consumes the
+	 * fd transaction and installs the stock error/read state before we
+	 * turn the result into the same -EINVAL a stock invalid query returns.
+	 * Returning before this call is what the same-fd reuse probe detects.
+	 */
+	ssize_t ret = selinux_transaction_write_fn(file, buf, size, pos);
+	if (hidden && ret > 0) {
+		struct simple_transaction_argresp *ar = file->private_data;
+
+		if (ar) {
+			ar->size = 0;
+			ar->data[0] = '\0';
+		}
+		ret = -EINVAL;
 	}
 
-	ssize_t ret = selinux_transaction_write_fn(file, buf, size, pos);
-	if (!(ret > 0))
-		return ret;
+	/*
+	 * Keep the cached policy epoch stable for non-hidden access queries too.
+	 * The fake status page reports policyload=1, so a stock seqno other than
+	 * one would disagree with it on the policyload/seqno probe.
+	 */
+	if (ret > 0 && mode == KSU_HIDE_QUERY_ACCESS) {
+		struct simple_transaction_argresp *ar = file->private_data;
+		uint32_t avd_allowed, ff, avd_auditallow, avd_auditdeny, avd_seqno, avd_flags;
 
-	if (ino != SEL_ACCESS)
-		return ret;
+		if (ar &&
+		    sscanf(ar->data, "%x %x %x %x %u %x",
+			   &avd_allowed, &ff, &avd_auditallow, &avd_auditdeny,
+			   &avd_seqno, &avd_flags) == 6) {
+			avd_seqno = 1;
+			ar->size = scnprintf(ar->data, SIMPLE_TRANSACTION_LIMIT,
+					     "%x %x %x %x %u %x",
+					     avd_allowed, ff, avd_auditallow,
+					     avd_auditdeny, avd_seqno, avd_flags);
+		}
+	}
 
-	// simple_transaction_get()
-	struct simple_transaction_argresp *ar = file->private_data;
-	if (!ar)
-		return ret;
-
-	uint32_t avd_allowed, ff, avd_auditallow, avd_auditdeny, avd_seqno, avd_flags;
-	if (sscanf(ar->data, "%x %x %x %x %u %x", &avd_allowed, &ff, &avd_auditallow, &avd_auditdeny, &avd_seqno, &avd_flags) != 6)
-		return ret;
-
-	if (IS_ENABLED(CONFIG_KSU_DEBUG))
-		pr_info("ar->data: before: %s \n", ar->data);
-
-	avd_seqno = 1; // simple_transaction_set()
-	ar->size = scnprintf(ar->data, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd_allowed, ff, avd_auditallow, avd_auditdeny, avd_seqno, avd_flags);
-
-	if (IS_ENABLED(CONFIG_KSU_DEBUG))
-		pr_info("ar->data: after: %s \n", ar->data);
-
+	kfree(kbuf);
 	return ret;
 
 skip_destroy:
+	kfree(kbuf);
 	return selinux_transaction_write_fn(file, buf, size, pos);
 }
 

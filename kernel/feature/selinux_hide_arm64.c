@@ -79,6 +79,9 @@ hook_classic:
 
 static char *sh_simple_transaction_get(struct file *file, const char __user *buf, size_t size)
 {
+	const char *name = file->f_path.dentry->d_name.name;
+	char *data;
+
 	if (unlikely(!ksu_selinux_hide_enabled))
 		goto skip_destroy;
 
@@ -88,35 +91,24 @@ static char *sh_simple_transaction_get(struct file *file, const char __user *buf
 	if (current_uid().val < 10000)
 		goto skip_destroy;
 
-#define SEL_CONTEXT 5
-#define SEL_ACCESS 6
-	ino_t ino = file_inode(file)->i_ino;
-
-	char *data = simple_transaction_get(file, buf, size);
+	data = simple_transaction_get(file, buf, size);
 	if (IS_ERR(data))
 		return PTR_ERR(data);
 
-	if (ino == SEL_CONTEXT && ksu_should_destroy_context(data, size, true)) {
-		pr_info_ratelimited("selinux_hide: simple_transaction_get: context: destroy: %s \n", data);
-		do_useless_alloc(size);
-		do_useless_alloc(size);
-		do_useless_alloc(size);
-		return ERR_PTR(-EINVAL);
+	/*
+	 * Do not reject here.  Poison the hidden token inside the transaction
+	 * buffer and let the stock write handler fail on its own; this keeps the
+	 * fd consumed, the readback empty and the error path identical to an
+	 * ordinary unknown context/access query.
+	 */
+	if (!strcmp(name, "context"))
+		ksu_hide_filter(data, size, KSU_HIDE_QUERY_LABEL, true);
+	else if (!strcmp(name, "access"))
+		ksu_hide_filter(data, size, KSU_HIDE_QUERY_ACCESS, true);
+	else if (!strcmp(name, "create") || !strcmp(name, "relabel") ||
+		 !strcmp(name, "user") || !strcmp(name, "member"))
+		ksu_hide_filter(data, size, KSU_HIDE_QUERY_PAIR, true);
 
-//		replace_after_second_colon(data, size);
-//		do_useless_alloc(size);
-	}
-
-	if (ino == SEL_ACCESS && ksu_should_destroy_context(data, size, false)) {
-		pr_info("selinux_hide: simple_transaction_get: access: destroy: %s \n", data);
-		do_useless_alloc(size);
-		do_useless_alloc(size);
-		do_useless_alloc(size);
-		return ERR_PTR(-EINVAL);
-
-//		replace_after_second_colon(data, size);
-//		do_useless_alloc(size);
-	}
 	return data;
 
 skip_destroy:;
@@ -271,14 +263,9 @@ static __always_inline int should_ret_einval(const char *scontext, u32 scontext_
 	if (current_uid().val < 10000)
 		return 0;
 
-	if (!ksu_should_destroy_context(scontext, scontext_len, true))
+	if (!ksu_hide_filter(scontext, scontext_len, KSU_HIDE_QUERY_LABEL, false))
 		return 0;
 
-	pr_info_ratelimited("selinux_hide: security_context_to_sid: destroy: %.*s\n", scontext_len, scontext);
-//	replace_after_second_colon(data, size);
-	do_useless_alloc(scontext_len);
-	do_useless_alloc(scontext_len);
-	do_useless_alloc(scontext_len);
 	return -EINVAL;
 }
 

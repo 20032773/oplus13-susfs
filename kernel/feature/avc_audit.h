@@ -16,39 +16,15 @@
 
 #include "avc_spoof.h"
 
-static bool ksu_selinux_hide_enabled;
-static u32 cached_su_sid;
-static u32 priv_app_sid __read_mostly = 0;
-
-static inline int ksu_selinux_get_sids()
-{
-	int err = security_secctx_to_secid("u:r:priv_app:s0:c512,c768", strlen("u:r:priv_app:s0:c512,c768"), &priv_app_sid);
-	if (!err)
-		pr_info("selinux_hide: priv_app_sid: %u\n", priv_app_sid);
-
-	if (!priv_app_sid)
-		return -1;
-
-	return 0;
-}
-
+/*
+ * Do not resolve or render a private priv_app alias here.  The shared
+ * avc_spoof helper already maps su/ksu targets to untrusted_app, and it also
+ * keys off the SIDs it resolved itself.  Keeping a second priv_app lookup made
+ * the whole slow_avc_audit hook fail on policies that do not define the alias.
+ */
 static __always_inline void ksu_slow_avc_audit_inline(u32 *tsid)
 {
-	/* avc_spoof checks its own SIDs/toggle; selinux_hide keeps its own. */
 	ksu_avc_spoof_rewrite_tsid(tsid);
-
-	if (unlikely(!ksu_selinux_hide_enabled))
-		return;
-
-	// won't happen. this is unreachable if so
-	//if (unlikely(!priv_app_sid))
-	//	return;
-
-	if (*tsid != cached_su_sid)
-		return;
-
-	pr_info("selinux_hide: slow_avc_audit: replace tsid: %u with priv_app_sid: %u\n", *tsid, priv_app_sid);
-	*tsid = priv_app_sid;
 }
 
 #include "avc_audit_port.h"
@@ -107,16 +83,11 @@ __overloaded static int ksu_slow_avc_audit_handler_4(SLOW_AVC_AUDIT_TYPE_4)
 
 static void ksu_init_slow_avc_audit_hook(void)
 {
-	int ret = ksu_selinux_get_sids();
-	if (ret) {
-		pr_info("selinux_hide: sid grab fail?\n");
-		goto bail;
-	}
-
 	uintptr_t target = kallsyms_lookup_retry("slow_avc_audit");
 	if (!target)
 		goto bail;
 
+	int ret = 0;
 	uintptr_t landing_pad = 0x0;
 	uintptr_t callsite = kallsyms_lookup_retry("avc_has_extended_perms");
 	if (!callsite)
@@ -180,10 +151,6 @@ static int slow_avc_audit_pre_handler(struct kprobe *p, struct pt_regs *regs)
 
 static void ksu_init_slow_avc_audit_hook(void) 
 {
-	int ret = ksu_selinux_get_sids();
-	if (ret)
-		pr_info("selinux_hide: sid grab fail?\n");
-
 	slow_avc_audit_kp = init_kprobe("slow_avc_audit", slow_avc_audit_pre_handler);
 }
 
@@ -198,14 +165,6 @@ void ksu_slow_avc_audit(u32 *tsid)
 
 static void ksu_init_slow_avc_audit_hook(void) 
 {
-	int ret = ksu_selinux_get_sids();
-	if (!ret)
-		return;
-
-	// doesnt really matter if this fails
-	// replacing 0 with soemthing is not a problem
-	// this is for the manual hook part so yeah
-	pr_info("selinux_hide: sid grab fail?\n");
 }
 #endif /* arm32 patched from slow_avc_audit_port.h */
 #endif
