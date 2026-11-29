@@ -365,7 +365,7 @@ if [ -f "$C1_COMPAT_MK" ] && grep -qF "$C1_BAD_PROBE" "$C1_COMPAT_MK"; then
 	if grep -q 'avc_has_perm(struct selinux_state' "$KSRC/security/selinux/include/avc.h"; then
 		log "component1 compat.mk：這棵樹的 avc_has_perm() 仍帶 selinux_state，判斷結果正確，不修改"
 	else
-		sed -i 's#grep -q "struct selinux_state " $(srctree)/security/selinux/include/security.h#grep -q "avc_has_perm(struct selinux_state" $(srctree)/security/selinux/include/avc.h#' "$C1_COMPAT_MK"
+		sed -i 's#grep -q "struct selinux_state " $(srctree)/security/selinux/include/security.h#grep -q "avc_has_perm.struct selinux_state" $(srctree)/security/selinux/include/avc.h#' "$C1_COMPAT_MK"
 		grep -qF "$C1_BAD_PROBE" "$C1_COMPAT_MK" && die "修正 component1 compat.mk 失敗"
 		ok "已修正 component1 compat.mk 的 selinux_state 判斷（改看 avc_has_perm 原型）"
 	fi
