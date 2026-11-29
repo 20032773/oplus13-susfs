@@ -174,6 +174,8 @@ disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核
   讀取時用同一個 lib/lz4 解壓，出錯會讓系統分區讀不出來，收益只有 zram 小幅加速。
 - 2026-11-29 component1 builtin 同步到 57f6030c（caa5113e 之後 3 個 commit：sepolicy 修補要求 LOAD_POLICY 權限的安全修正、
   selinux_hide 非匯出符號修正、KPM 預設 y），UAPI 仍是 6，main 仍停在 eeeb52ea（35100）。
+  57f6030c 的 a73ac1b4 在 6.6 編譯失敗：compat.mk 用 security.h 有沒有 "struct selinux_state " 判斷 avc_has_perm 要不要帶 &selinux_state，
+  但 6.4+ 拿掉參數、結構還在 → 誤判。build.sh 在 setup.sh 之後把判斷改成看 avc.h 的 avc_has_perm 原型（使用者 2026-11-29 同意，上游修好自動略過）。
 - 手動觸發的 run 各自一個 concurrency group，可以同時編好幾版；排程只保留最新一次。
 ### C. 執行階段模組（和內核分開，中性命名）
 ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.kernel.post_boot-memory.sh 設定。

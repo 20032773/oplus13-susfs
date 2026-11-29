@@ -356,6 +356,21 @@ if [[ ! $C1_REF =~ ^[0-9a-f]{7,40}$ ]] && [ "$C1_REF" != lock ]; then export KSU
 [ "$(git -C "$KSRC/KernelSU" rev-parse HEAD)" = "$C1_SHA" ] || die "component1 的 checkout 被 setup.sh 改掉了"
 git -C "$KSRC/KernelSU" branch -f "$C1_MAIN_BRANCH" "$C1_MAIN_SHA" 2>/dev/null || true
 
+# 上游 bug（57f6030c 起）：kbuild-config/compat.mk 用 security.h 有沒有 "struct selinux_state " 判斷 avc_has_perm()
+# 要不要帶 &selinux_state，但 6.4+ 拿掉了這個參數、結構本身還在 → 6.6 被誤判，supercall/perm.c 編譯失敗。
+# 改成直接看 avc.h 的 avc_has_perm() 原型。這個旗標的其他用途都另外限定 < 6.4，不受影響。上游修好後自動略過。
+C1_COMPAT_MK="$KSRC/KernelSU/kernel/kbuild-config/compat.mk"
+C1_BAD_PROBE='grep -q "struct selinux_state " $(srctree)/security/selinux/include/security.h'
+if [ -f "$C1_COMPAT_MK" ] && grep -qF "$C1_BAD_PROBE" "$C1_COMPAT_MK"; then
+	if grep -q 'avc_has_perm(struct selinux_state' "$KSRC/security/selinux/include/avc.h"; then
+		log "component1 compat.mk：這棵樹的 avc_has_perm() 仍帶 selinux_state，判斷結果正確，不修改"
+	else
+		sed -i 's#grep -q "struct selinux_state " $(srctree)/security/selinux/include/security.h#grep -q "avc_has_perm(struct selinux_state" $(srctree)/security/selinux/include/avc.h#' "$C1_COMPAT_MK"
+		grep -qF "$C1_BAD_PROBE" "$C1_COMPAT_MK" && die "修正 component1 compat.mk 失敗"
+		ok "已修正 component1 compat.mk 的 selinux_state 判斷（改看 avc_has_perm 原型）"
+	fi
+fi
+
 # ======================================================================
 step "component2：整合"
 fetch_shallow "$WORK/c2" "$C2_REPO" "$C2_SHA"
