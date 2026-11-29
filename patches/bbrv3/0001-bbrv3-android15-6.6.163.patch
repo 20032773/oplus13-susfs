@@ -375,10 +375,10 @@ index 022fc6e..26d32f3 100644
  	/* Clean up fastopen related fields */
 diff --git a/net/ipv4/tcp_bbr3.c b/net/ipv4/tcp_bbr3.c
 new file mode 100644
-index 0000000..3160a78
+index 0000000..87dbe1d
 --- /dev/null
 +++ b/net/ipv4/tcp_bbr3.c
-@@ -0,0 +1,2363 @@
+@@ -0,0 +1,2376 @@
 +/* BBR (Bottleneck Bandwidth and RTT) congestion control
 + *
 + * BBR is a model-based congestion control algorithm that aims for low queues,
@@ -665,6 +665,7 @@ index 0000000..3160a78
 +static void bbr_check_probe_rtt_done(struct sock *sk);
 +
 +static void bbr3_skb_marked_lost(struct sock *sk, const struct sk_buff *skb);
++static void bbr3_init(struct sock *sk);
 +
 +static inline struct bbr3 *bbr3_get_priv(const struct sock *sk)
 +{
@@ -2364,8 +2365,20 @@ index 0000000..3160a78
 +	u32 bw, round_delivered;
 +	int ce_ratio = -1;
 +
-+	if(!bbr || !bbr->initialized)
-+		return;
++	if (unlikely(!bbr || !bbr->initialized)) {
++		/* bbr3_init() could not allocate the private state (GFP_ATOMIC).
++		 * Retry once; if memory is still short, fall back to Reno so the
++		 * flow keeps making progress instead of stalling at its initial cwnd.
++		 */
++		if (!bbr) {
++			bbr3_init(sk);
++			bbr = bbr3_get_priv(sk);
++		}
++		if (!bbr || !bbr->initialized) {
++			tcp_reno_cong_avoid(sk, 0, rs->acked_sacked);
++			return;
++		}
++	}
 +
 +	round_delivered = bbr_update_round_start(sk, rs, &ctx);
 +	if (bbr->round_start) {
@@ -2405,7 +2418,7 @@ index 0000000..3160a78
 +	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
 +	struct bbr3 *bbr;
 +
-+	bbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);
++	bbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC | __GFP_NOWARN);
 +	if (unlikely(!bbr))
 +		return;
 +

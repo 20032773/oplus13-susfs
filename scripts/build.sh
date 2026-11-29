@@ -40,11 +40,11 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${COMPONENTS:=1}"                      # 0 = 純內核：不整合三個元件（升級基底後先測這版）
 [ "$COMPONENTS" = 1 ] || ENABLE_BBG=0
 : "${ENABLE_RCU_LAZY:=0}"
-: "${ENABLE_BBRV3:=0}"
+: "${ENABLE_BBRV3:=0}"                     # 1 = 套 patches/bbrv3，預設擁塞控制改 bbr3
 : "${CPU_FLAG:=}"                          # 例如 -mcpu=oryon-1（指令集 + 排程模型）或 -mtune=oryon-1（只排程）；空白 = 不加
 : "${ENABLE_KPM:=0}"                       # 1 = CONFIG_KPM=y（還要用管理器刷 zip 時勾選 KPM 修補才會生效）
 : "${ENABLE_NET_EXTRAS:=0}"                # 1 = CAKE qdisc + TTL/HL 改寫
-: "${ENABLE_WQ_POWER_EFFICIENT:=0}"        # 1 = 開機參數 workqueue.power_efficient=1                       # 1 = 套 patches/bbrv3，預設擁塞控制改 bbr3
+: "${ENABLE_WQ_POWER_EFFICIENT:=0}"        # 1 = 開機參數 workqueue.power_efficient=1
 : "${KMI_CHECK:=1}"
 : "${KMI_BASE_REPO:=$LOS_KERNEL_REPO}"
 : "${KMI_BASE_REF:=}"                      # 空白：KERNEL_REPO 是 LOS 時用同一個 commit，否則用 lineage-24.0
@@ -55,8 +55,8 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${USE_LOCK:=0}"
 : "${LOCK_FILE:=$ROOT/versions.lock}"
 : "${JOBS:=$(nproc 2>/dev/null || echo 2)}"
-: "${CLANG_DIR:=$ROOT/.cache/clang-r563880c}"
 : "${CLANG_EXPECT:=r596125}"                 # r596125 = Clang 22.0.2（LOS 官方內核用的版本）；r563880c = Clang 21
+: "${CLANG_DIR:=$ROOT/.cache/clang-$CLANG_EXPECT}"
 case "$CLANG_EXPECT" in
 	r596125) _clang_branch=android17-release ;;
 	*) _clang_branch=android16-qpr2-release ;;
@@ -271,7 +271,8 @@ setup_git_auth
 setup_shim
 setup_clang
 if [ -n "$CPU_FLAG" ]; then
-	echo 'int x;' | "$CLANG_DIR/bin/clang" --target=aarch64-linux-gnu $CPU_FLAG -mgeneral-regs-only -Werror -x c -c - -o /dev/null 		|| die "編譯器不支援 $CPU_FLAG"
+	echo 'int x;' | "$CLANG_DIR/bin/clang" --target=aarch64-linux-gnu $CPU_FLAG -mgeneral-regs-only -Werror -x c -c - -o /dev/null ||
+		die "編譯器不支援 $CPU_FLAG"
 	log "CPU 調校：$CPU_FLAG"
 fi
 log "JOBS=$JOBS  KBUILD_BUILD_USER=$KBUILD_BUILD_USER  KBUILD_BUILD_HOST=$KBUILD_BUILD_HOST"
@@ -688,7 +689,8 @@ PY
 	step "KMI 比對：結構體佈局（BTF）"
 	# 模組直接存取欄位時 CRC 不一定會變；確認常被模組存取的網路結構，每個原版欄位都還在原位
 	STRICT=(sock sk_buff inet_connection_sock tcp_sock tcp_skb_cb tcp_congestion_ops inet_sock tcp_request_sock)
-	if python3 "$ROOT/scripts/layout_check.py" "$KMI_OUT/vmlinux" "$KOUT/vmlinux" "$REPORT/layout-check.txt" 		"${STRICT[@]}" -- rate_sample tcp_bbr_info; then
+	if python3 "$ROOT/scripts/layout_check.py" "$KMI_OUT/vmlinux" "$KOUT/vmlinux" "$REPORT/layout-check.txt" \
+		"${STRICT[@]}" -- rate_sample tcp_bbr_info; then
 		ok "結構體佈局一致"
 		LAYOUT_RESULT=pass
 	elif [ "$ENABLE_BBRV3" = "1" ]; then

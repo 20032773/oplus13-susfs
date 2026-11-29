@@ -176,6 +176,14 @@ disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核
   selinux_hide 非匯出符號修正、KPM 預設 y），UAPI 仍是 6，main 仍停在 eeeb52ea（35100）。
   57f6030c 的 a73ac1b4 在 6.6 編譯失敗：compat.mk 用 security.h 有沒有 "struct selinux_state " 判斷 avc_has_perm 要不要帶 &selinux_state，
   但 6.4+ 拿掉參數、結構還在 → 誤判。build.sh 在 setup.sh 之後把判斷改成看 avc.h 的 avc_has_perm 原型（使用者 2026-11-29 同意，上游修好自動略過）。
+- 2026-11-29 審查與修正：
+  - 合併檢查：LOS 與 LTS 都改過、自動合併的 112 個檔案，沒有重複套用的程式碼；只有 el2_setup.h、i2c-core-base.c 等 6 個檔案的
+    LOS 新增行不見，都是 LTS 帶來同一修正的較新版本取代（el2 的 E2H 偵測、i2c 註冊錯誤路徑），屬正常。
+  - kernel/lineage-24.0-lts 加兩個上游修正（UPSTREAM，cherry-pick）：028f3d0168f8（icc debugfs devm_kstrdup/kfree 不一致）、
+    493daf5bf2b9（icc debugfs 改用自己的讀寫函式）→ 消除 debugfs_create_str 的開機 WARNING。
+  - BBRv3：bbr3_main 在私有狀態配置失敗時先重試 bbr3_init，再失敗改用 tcp_reno_cong_avoid，不會卡在初始 cwnd；kmalloc 加 __GFP_NOWARN。
+  - 排程改編正式組合（本專案 LTS 分支 + 全部功能，KMI 基準 LOS lineage-24.0），key 含 LTS/LOS/三元件與腳本設定雜湊。
+  - anykernel.sh：do.cleanuponabort=1（中止時清掉暫存檔，避免 recovery 殘留狀態）。
 - 手動觸發的 run 各自一個 concurrency group，可以同時編好幾版；排程只保留最新一次。
 ### C. 執行階段模組（和內核分開，中性命名）
 ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.kernel.post_boot-memory.sh 設定。

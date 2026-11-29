@@ -113,6 +113,12 @@ jobs:
       skip: ${{ steps.decide.outputs.skip }}
       key: ${{ steps.refs.outputs.key }}
     steps:
+      - name: 取出專案（計算腳本與設定的雜湊）
+        if: github.event_name == 'schedule'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: 讀取最新 commit
         id: refs
         if: github.event_name == 'schedule'
@@ -126,12 +132,16 @@ jobs:
           if [ -n "$TOKEN" ]; then
             auth=(-c "http.https://github.com/${{ github.repository_owner }}/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)")
           fi
-          base=$(git ls-remote "${KERNEL_REPO:-https://github.com/LineageOS/android_kernel_oneplus_sm8750}" refs/heads/lineage-24.0 | cut -f1)
+          # 排程編的是目前正式使用的組合：本專案的 6.6 LTS 合併分支 + 全部已啟用的功能。
+          # LOS 原版分支只拿來當 KMI 比對的基準；LOS 有新 commit 時 KMI 比對會告訴我們要不要重新合併。
+          lts=$(git "${auth[@]}" ls-remote "https://github.com/${{ github.repository }}.git" refs/heads/kernel/lineage-24.0-lts | cut -f1)
+          los=$(git ls-remote "${KERNEL_REPO:-https://github.com/LineageOS/android_kernel_oneplus_sm8750}" refs/heads/lineage-24.0 | cut -f1)
           c1=$(git "${auth[@]}" ls-remote "$C1_REPO" "refs/heads/${C1_PREFIX}builtin" | cut -f1)
           c2=$(git "${auth[@]}" ls-remote "${C2_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}" "refs/heads/${C2_PREFIX}gki-android15-6.6" | cut -f1)
-          [ -n "$base" ] && [ -n "$c1" ] && [ -n "$c2" ] || { echo "讀不到某個來源的 commit"; exit 1; }
-          echo "base=$base component1=$c1 component2=$c2"
-          echo "key=seen-$(printf '%s %s %s' "$base" "$c1" "$c2" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
+          c3=$(git ls-remote https://github.com/vc-teahouse/Baseband-guard refs/heads/main | cut -f1)
+          [ -n "$lts" ] && [ -n "$los" ] && [ -n "$c1" ] && [ -n "$c2" ] && [ -n "$c3" ] || { echo "讀不到某個來源的 commit"; exit 1; }
+          echo "lts=$lts los=$los component1=$c1 component2=$c2 component3=$c3"
+          echo "key=seen-$(printf '%s %s %s %s %s %s' "$lts" "$los" "$c1" "$c2" "$c3" "${{ hashFiles('scripts/**', 'configs/**', 'patches/**', 'anykernel/**') }}" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
 
       - name: 查詢是否已編過
         id: seen
@@ -171,22 +181,23 @@ jobs:
           echo "KERNEL_REPO=${{ vars.KERNEL_REPO }}" >> "$GITHUB_ENV"
           if [ "${{ github.event_name }}" = "schedule" ]; then
             {
-              echo "KERNEL_REF=lineage-24.0"
+              echo "KERNEL_REPO=https://github.com/${{ github.repository }}.git"
+              echo "KERNEL_REF=kernel/lineage-24.0-lts"
               echo "C1_REF=builtin"
               echo "C2_REF=gki-android15-6.6"
               echo "C3_REF=main"
               echo "KMI_CHECK=1"
-              echo "KMI_BASE_REF="
+              echo "KMI_BASE_REF=lineage-24.0"
               echo "USE_LOCK=0"
               echo "ENABLE_BBG=1"
               echo "ENABLE_RCU_LAZY=0"
               echo "COMPONENTS=1"
-              echo "ENABLE_BBRV3=0"
+              echo "ENABLE_BBRV3=1"
               echo "CLANG_EXPECT=r596125"
               echo "CPU_FLAG=-mcpu=oryon-1"
-              echo "ENABLE_KPM=0"
-              echo "ENABLE_NET_EXTRAS=0"
-              echo "ENABLE_WQ_POWER_EFFICIENT=0"
+              echo "ENABLE_KPM=1"
+              echo "ENABLE_NET_EXTRAS=1"
+              echo "ENABLE_WQ_POWER_EFFICIENT=1"
             } >> "$GITHUB_ENV"
           else
             {
