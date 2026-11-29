@@ -17,7 +17,12 @@
 | `scripts/lib.sh` | 共用函式 |
 | `configs/op13.config` | 主要設定 fragment |
 | `configs/bbg.config` | component3 的設定 |
-| `configs/rcu-lazy.config` | 實驗選項（預設關） |
+| `configs/bbrv3.config`、`patches/bbrv3/` | BBRv3（選用） |
+| `configs/kpm.config` | KPM（選用） |
+| `configs/net-extras.config` | CAKE qdisc + TTL/HL 改寫（選用） |
+| `configs/kmi-verified.txt` | 已驗證不影響手機模組的 KMI 變動 |
+| `scripts/kmi_scan.py` | 掃描模組引用的符號 |
+| `scripts/layout_check.py` | 用 BTF 比對結構體佈局 |
 | `anykernel/anykernel.sh` | 刷機腳本 |
 | `versions.lock` | 已知正常的版本組合 |
 
@@ -83,7 +88,15 @@ gh run download <run-id> -R <帳號>/minatooplus13 -D out/run-<run-id>
 | `kmi_base_ref` | 自動 | 原版內核 ref；自動 = base 是 LOS 時用同一個 commit，否則 `lineage-24.0` |
 | `use_lock` | 關 | 改用 `versions.lock` 的 commit |
 | `enable_bbg` | 開 | 啟用 component3 |
-| `enable_rcu_lazy` | 關 | 實驗選項 |
+| `kernel_repo` | 空白 | base repo；`self` = 本專案的分支（例如 `kernel/lineage-24.0-lts`） |
+| `components` | 開 | 關 = 不加三個元件的純內核 |
+| `clang_version` | `r596125` | 編譯器（Clang 22）；可選 `r563880c`（Clang 21） |
+| `enable_bbrv3` | 關 | BBRv3，預設擁塞控制改 `bbr3` |
+| `cpu_tune` | `oryon-1` | `-mtune`（只改指令排程，不改指令集） |
+| `enable_kpm` | 關 | KPM；刷機時要用管理器刷 zip 並勾選 KPM 修補 |
+| `enable_net_extras` | 關 | CAKE qdisc + iptables TTL/HL |
+| `enable_wq_power_efficient` | 關 | 開機參數 `workqueue.power_efficient=1` |
+| `enable_rcu_lazy` | 關 | 開機參數 `rcu_nocbs=all rcutree.enable_rcu_lazy=1` |
 | `create_release` | 關 | 另外建立私人 Release |
 
 ### 排程

@@ -85,7 +85,7 @@ build.sh 會自動檢查 uname、user@host、zip 檔名、kernel.string、txt �
 
 ## 設定
 - 產生方式照 LOS vendor/lineage/build/tasks/kernel.mk：gki_defconfig → olddefconfig → merge_config.sh -m 依序合併
-  vendor/sun_perf.config、vendor/oplus/sun_perf.config、configs/op13.config（、configs/bbg.config、configs/rcu-lazy.config），每合一個就 olddefconfig。
+  vendor/sun_perf.config、vendor/oplus/sun_perf.config、configs/op13.config（、bbg、kpm、net-extras、bbrv3，以及由原版 CONFIG_CMDLINE 加上追加參數產生的 cmdline fragment），每合一個就 olddefconfig。
 - LOS 原版：LTO_NONE、AutoFDO 沒開、TCP cubic、ZRAM 預設 lzo-rle、HZ=250、LOCALVERSION="-4k" + LOCALVERSION_AUTO=y。
 - 改 LOCALVERSION 不影響 KMI（MODVERSIONS=y，只比 CRC）。
 - CONFIG_CMDLINE 是 EXTEND 模式，內建 cgroup_disable=pressure、kvm-arm.mode=protected 等，不要刪。
@@ -155,7 +155,7 @@ gh run download <run-id> -D out/run-<run-id>
   android15-6.6-lts 不保證 KMI：70 CRC 變動、18 移除。scripts/kmi_scan.py 掃 992 個手機模組，只有 __tty_port_tty_hangup 被用到（cdc_acm、usbserial、rfcomm）→ 在 tty_port.c 補回相容匯出（同原型、同 CRC）；
   其餘 165 個（含新增）列在 configs/kmi-verified.txt，KMI 比對只放行清單內的。LOS 更新模組或換 base 後要重跑 kmi_scan.py。
 ### B. 選用功能（各自開關、預設關、一次只開一個、每項都跑 KMI_CHECK）
-RCU lazy（configs/rcu-lazy.config）、BBRv3（WildKernels/kernel_patches android15-6.6 backport）、
+RCU lazy（開機參數，ENABLE_RCU_LAZY）、BBRv3（WildKernels/kernel_patches android15-6.6 backport）、
 省電小補丁（WildKernels/kernel_patches/common：avoid_extra_s2idle_wake_attempts、minimise_wakeup_time、add_limitation_scaling_min_freq、
 disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核）。ADIOS 先不做。
 - BBRv3（2026-11-29，使用者同意在這一項破例規則 11）：patches/bbrv3/0001-bbrv3-android15-6.6.163.patch
@@ -165,6 +165,12 @@ disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核
   tcp_congestion_ops/inet_sock/tcp_request_sock 每個原版欄位都要有相同位移與大小、總大小相同，否則失敗（報告 layout-check.txt）。
   rate_sample（72→88）、tcp_bbr_info（20→52）尾端變大，只報告。sm8750-modules 原始碼搜不到 first_tx_mstamp / delivered_mstamp。
   開關：workflow enable_bbrv3（預設關），configs/bbrv3.config：TCP_CONG_BBR3=y、預設 bbr3（bbr v1 保留）。
+- 2026-11-29 加入（各自開關、預設關）：CPU_TUNE=-mtune（預設 oryon-1，只改排程模型，不用 -mcpu 以免產生核心沒開的指令）、
+  ENABLE_KPM（CONFIG_KPM=y；這版 component1 的 KPM 只是 KernelPatch 橋接，要用管理器刷 AnyKernel3 zip 並勾「KPM 修補」把 kpimg 打進 Image；
+  6.6 的 kallsyms_lookup_name 已會去掉 .llvm. 後綴，不需要 davinci 那個 kallsyms 補丁）、ENABLE_NET_EXTRAS（CAKE + XT_TARGET_HL/TTL）、
+  ENABLE_WQ_POWER_EFFICIENT（開機參數）。page-cluster 已是 0（LOS 設定）不用做。
+  LZ4 1.9.4（davinci 版本把 LZ4_MEMORY_USAGE 改 10、改 LZ4_stream_t）不做：/vendor、/odm、/vendor_dlkm、/system_dlkm 是 erofs，
+  讀取時用同一個 lib/lz4 解壓，出錯會讓系統分區讀不出來，收益只有 zram 小幅加速。
 - 手動觸發的 run 各自一個 concurrency group，可以同時編好幾版；排程只保留最新一次。
 ### C. 執行階段模組（和內核分開，中性命名）
 ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.kernel.post_boot-memory.sh 設定。

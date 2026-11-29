@@ -40,7 +40,11 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${COMPONENTS:=1}"                      # 0 = 純內核：不整合三個元件（升級基底後先測這版）
 [ "$COMPONENTS" = 1 ] || ENABLE_BBG=0
 : "${ENABLE_RCU_LAZY:=0}"
-: "${ENABLE_BBRV3:=0}"                       # 1 = 套 patches/bbrv3，預設擁塞控制改 bbr3
+: "${ENABLE_BBRV3:=0}"
+: "${CPU_TUNE:=}"                          # 例如 oryon-1：只加 -mtune（指令排程模型），不改指令集；空白 = 不加
+: "${ENABLE_KPM:=0}"                       # 1 = CONFIG_KPM=y（還要用管理器刷 zip 時勾選 KPM 修補才會生效）
+: "${ENABLE_NET_EXTRAS:=0}"                # 1 = CAKE qdisc + TTL/HL 改寫
+: "${ENABLE_WQ_POWER_EFFICIENT:=0}"        # 1 = 開機參數 workqueue.power_efficient=1                       # 1 = 套 patches/bbrv3，預設擁塞控制改 bbr3
 : "${KMI_CHECK:=1}"
 : "${KMI_BASE_REPO:=$LOS_KERNEL_REPO}"
 : "${KMI_BASE_REF:=}"                      # 空白：KERNEL_REPO 是 LOS 時用同一個 commit，否則用 lineage-24.0
@@ -266,6 +270,10 @@ need_tools
 setup_git_auth
 setup_shim
 setup_clang
+if [ -n "$CPU_TUNE" ]; then
+	echo 'int x;' | "$CLANG_DIR/bin/clang" --target=aarch64-linux-gnu -mtune="$CPU_TUNE" -Werror -x c -c - -o /dev/null 		|| die "編譯器不支援 -mtune=$CPU_TUNE"
+	log "CPU 調校：-mtune=$CPU_TUNE"
+fi
 log "JOBS=$JOBS  KBUILD_BUILD_USER=$KBUILD_BUILD_USER  KBUILD_BUILD_HOST=$KBUILD_BUILD_HOST"
 
 # ======================================================================
@@ -427,7 +435,18 @@ else
 	FRAGS=("$WORK/op13-pure.config")
 fi
 [ "$ENABLE_BBG" = "1" ] && FRAGS+=("$ROOT/configs/bbg.config")
-[ "$ENABLE_RCU_LAZY" = "1" ] && FRAGS+=("$ROOT/configs/rcu-lazy.config")
+[ "$COMPONENTS" = 1 ] && [ "$ENABLE_KPM" = "1" ] && FRAGS+=("$ROOT/configs/kpm.config")
+[ "$ENABLE_NET_EXTRAS" = "1" ] && FRAGS+=("$ROOT/configs/net-extras.config")
+# 開機參數：在原版 CONFIG_CMDLINE 後面追加（EXTEND 模式，bootloader 的參數還會接在後面）
+CMDLINE_EXTRA=""
+[ "$ENABLE_RCU_LAZY" = "1" ] && CMDLINE_EXTRA+=" rcu_nocbs=all rcutree.enable_rcu_lazy=1"
+[ "$ENABLE_WQ_POWER_EFFICIENT" = "1" ] && CMDLINE_EXTRA+=" workqueue.power_efficient=1"
+if [ -n "$CMDLINE_EXTRA" ]; then
+	stock_cmdline=$(cfg_val "$STOCK_OUT" CMDLINE); stock_cmdline=${stock_cmdline#\"}; stock_cmdline=${stock_cmdline%\"}
+	echo "CONFIG_CMDLINE=\"$stock_cmdline$CMDLINE_EXTRA\"" > "$WORK/cmdline.config"
+	FRAGS+=("$WORK/cmdline.config")
+	log "開機參數追加：$CMDLINE_EXTRA"
+fi
 [ "$ENABLE_BBRV3" = "1" ] && FRAGS+=("$ROOT/configs/bbrv3.config")
 gen_config "$KSRC" "$KOUT" "${FRAGS[@]}"
 
@@ -450,11 +469,20 @@ if [ "$COMPONENTS" = 1 ]; then
 	want KSU y
 	want KSU_SUSFS y
 	unset_ok KSU_SUSFS_ENABLE_LOG
-	unset_ok KPM
+	if [ "$ENABLE_KPM" = "1" ]; then want KPM y; want KALLSYMS_ALL y; else unset_ok KPM; fi
 else
 	unset_ok KSU
 fi
 want HZ 250
+if [ "$ENABLE_NET_EXTRAS" = "1" ]; then
+	want NET_SCH_CAKE y
+	want NETFILTER_XT_TARGET_HL y
+fi
+if [ -n "$CMDLINE_EXTRA" ]; then
+	for a in $CMDLINE_EXTRA; do
+		case "$(cfg_val "$KOUT" CMDLINE)" in *"$a"*) ok "CONFIG_CMDLINE 含 $a" ;; *) warn "CONFIG_CMDLINE 沒有 $a"; fail=1 ;; esac
+	done
+fi
 want CFI_CLANG y
 want MODVERSIONS y
 if [ "$ENABLE_BBRV3" = "1" ]; then
@@ -495,11 +523,11 @@ def load(p):
         if m: d[m.group(1)] = "n"
     return d
 a, b = load(sys.argv[1]), load(sys.argv[2])
-# 允許變動的選項：元件本身、LTO/AutoFDO、版本字串、TCP 預設、tmpfs xattr、cmdline（rcu-lazy 開關）
+# 允許變動的選項：元件本身、LTO/AutoFDO、版本字串、TCP 預設、tmpfs xattr、cmdline（開機參數追加）、選用功能
 # MODULE_SCMVERSION 依賴 LOCALVERSION_AUTO：只影響編模組時的 modinfo，struct module 的 scmversion 欄位是無條件存在的
 allow = re.compile(r"^(KSU(_.*)?|KPM|BBG(_.*)?|LSM|LTO(_.*)?|HAS_LTO_CLANG|AUTOFDO_CLANG|"
                    r"LOCALVERSION|LOCALVERSION_AUTO|MODULE_SCMVERSION|DEFAULT_BBR|DEFAULT_BBR3|TCP_CONG_BBR3|DEFAULT_CUBIC|DEFAULT_TCP_CONG|"
-                   r"TMPFS_XATTR|TMPFS_POSIX_ACL|CMDLINE)$")
+                   r"TMPFS_XATTR|TMPFS_POSIX_ACL|CMDLINE|NET_SCH_CAKE|NETFILTER_XT_TARGET_HL|IP_NF_TARGET_TTL|IP6_NF_TARGET_HL)$")
 lines, bad = [], []
 for k in sorted(set(a) | set(b)):
     va, vb = a.get(k, "n"), b.get(k, "n")
@@ -520,7 +548,9 @@ step "編譯 Image"
 AFDO="$KSRC/android/gki/aarch64/afdo/kernel.afdo"
 [ -f "$AFDO" ] || die "找不到 AutoFDO profile：$AFDO"
 SECONDS=0
-kmake "$KSRC" "$KOUT" -j"$JOBS" CLANG_AUTOFDO_PROFILE="$AFDO" Image
+KCF=()
+[ -n "$CPU_TUNE" ] && KCF=(KCFLAGS="-mtune=$CPU_TUNE")
+kmake "$KSRC" "$KOUT" -j"$JOBS" CLANG_AUTOFDO_PROFILE="$AFDO" "${KCF[@]}" Image
 log "編譯耗時 $((SECONDS / 60)) 分 $((SECONDS % 60)) 秒"
 IMAGE="$KOUT/arch/arm64/boot/Image"
 [ -f "$IMAGE" ] || die "沒有產生 Image"
@@ -553,6 +583,10 @@ probe="$KOUT/kernel/sched/.core.o.cmd"
 [ -f "$probe" ] || die "找不到 $probe"
 grep -q -- '-flto=thin' "$probe" || die "$probe 沒有 -flto=thin"
 grep -q -- '-fprofile-sample-use=' "$probe" || die "$probe 沒有 -fprofile-sample-use"
+if [ -n "$CPU_TUNE" ]; then
+	grep -q -- "-mtune=$CPU_TUNE" "$probe" || die "$probe 沒有 -mtune=$CPU_TUNE"
+	ok "含 -mtune=$CPU_TUNE 的 .o.cmd：$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- "-mtune=$CPU_TUNE" {} + | wc -l) 個"
+fi
 n_lto=$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- '-flto=thin' {} + | wc -l)
 n_fdo=$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- '-fprofile-sample-use=' {} + | wc -l)
 ok "含 -flto=thin 的 .o.cmd：$n_lto 個；含 -fprofile-sample-use 的：$n_fdo 個"
@@ -707,6 +741,10 @@ component3=$C3_SHA
 component3_enabled=$ENABLE_BBG
 rcu_lazy=$ENABLE_RCU_LAZY
 bbrv3=$ENABLE_BBRV3
+cpu_tune=${CPU_TUNE:-none}
+kpm=$ENABLE_KPM
+net_extras=$ENABLE_NET_EXTRAS
+wq_power_efficient=$ENABLE_WQ_POWER_EFFICIENT
 compiler=$CLANG_EXPECT
 layout=${LAYOUT_RESULT:-skip}
 anykernel_tools=$AK3_TOOLS_SHA
