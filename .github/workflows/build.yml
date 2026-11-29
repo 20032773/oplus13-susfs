@@ -43,6 +43,17 @@ on:
         description: "啟用 component3"
         type: boolean
         default: true
+      enable_bbrv3:
+        description: "BBRv3（預設擁塞控制改成 bbr3）"
+        type: boolean
+        default: false
+      clang_version:
+        description: "編譯器"
+        type: choice
+        options:
+          - r596125
+          - r563880c
+        default: r596125
       enable_rcu_lazy:
         description: "RCU lazy（實驗）"
         type: boolean
@@ -55,7 +66,8 @@ on:
     - cron: "17 19 * * *" # 每天台灣時間 03:17
 
 concurrency:
-  group: minatooplus13-${{ github.ref }}
+  # 手動觸發的每次 run 各自一組（可以同時編好幾版）；排程只保留最新一次
+  group: minatooplus13-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'schedule' }}
   cancel-in-progress: true
 
 permissions:
@@ -149,6 +161,8 @@ jobs:
               echo "ENABLE_BBG=1"
               echo "ENABLE_RCU_LAZY=0"
               echo "COMPONENTS=1"
+              echo "ENABLE_BBRV3=0"
+              echo "CLANG_EXPECT=r596125"
             } >> "$GITHUB_ENV"
           else
             {
@@ -162,6 +176,8 @@ jobs:
               echo "ENABLE_BBG=${{ inputs.enable_bbg && 1 || 0 }}"
               echo "ENABLE_RCU_LAZY=${{ inputs.enable_rcu_lazy && 1 || 0 }}"
               echo "COMPONENTS=${{ inputs.components && 1 || 0 }}"
+              echo "ENABLE_BBRV3=${{ inputs.enable_bbrv3 && 1 || 0 }}"
+              echo "CLANG_EXPECT=${{ inputs.clang_version }}"
             } >> "$GITHUB_ENV"
             case "${{ inputs.kernel_repo }}" in
               "") ;;
@@ -203,30 +219,35 @@ jobs:
         id: clang-cache
         uses: actions/cache/restore@v4
         with:
-          path: .cache/clang-r563880c
-          key: clang-r563880c-v1
+          path: .cache/clang-${{ env.CLANG_EXPECT }}
+          key: clang-${{ env.CLANG_EXPECT }}-v1
 
       - name: 下載 Clang
         if: steps.clang-cache.outputs.cache-hit != 'true'
         run: |
-          mkdir -p .cache/clang-r563880c
+          case "$CLANG_EXPECT" in
+            r596125) branch=android17-release ;;
+            r563880c) branch=android16-qpr2-release ;;
+            *) echo "未知的編譯器版本 $CLANG_EXPECT"; exit 1 ;;
+          esac
+          mkdir -p ".cache/clang-$CLANG_EXPECT"
           curl -fsSL --retry 3 --retry-delay 10 -o /tmp/clang.tar.gz \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android16-qpr2-release/clang-r563880c.tar.gz"
-          tar -xzf /tmp/clang.tar.gz -C .cache/clang-r563880c
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$branch/clang-$CLANG_EXPECT.tar.gz"
+          tar -xzf /tmp/clang.tar.gz -C ".cache/clang-$CLANG_EXPECT"
           rm -f /tmp/clang.tar.gz
-          .cache/clang-r563880c/bin/clang --version | head -n1
+          ".cache/clang-$CLANG_EXPECT/bin/clang" --version | head -n1
 
       - name: 儲存 Clang 快取
         if: steps.clang-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: .cache/clang-r563880c
-          key: clang-r563880c-v1
+          path: .cache/clang-${{ env.CLANG_EXPECT }}
+          key: clang-${{ env.CLANG_EXPECT }}-v1
 
       - name: 執行編譯腳本
         env:
           GIT_AUTH_TOKEN: ${{ vars.C1_REPO != '' && secrets.MIRROR_TOKEN || github.token }}
-          CLANG_DIR: ${{ github.workspace }}/.cache/clang-r563880c
+          CLANG_DIR: ${{ github.workspace }}/.cache/clang-${{ env.CLANG_EXPECT }}
           OUT_DIR: ${{ github.workspace }}/out
         run: bash scripts/build.sh
 

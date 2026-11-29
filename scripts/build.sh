@@ -40,6 +40,7 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${COMPONENTS:=1}"                      # 0 = 純內核：不整合三個元件（升級基底後先測這版）
 [ "$COMPONENTS" = 1 ] || ENABLE_BBG=0
 : "${ENABLE_RCU_LAZY:=0}"
+: "${ENABLE_BBRV3:=0}"                       # 1 = 套 patches/bbrv3，預設擁塞控制改 bbr3
 : "${KMI_CHECK:=1}"
 : "${KMI_BASE_REPO:=$LOS_KERNEL_REPO}"
 : "${KMI_BASE_REF:=}"                      # 空白：KERNEL_REPO 是 LOS 時用同一個 commit，否則用 lineage-24.0
@@ -51,8 +52,12 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${LOCK_FILE:=$ROOT/versions.lock}"
 : "${JOBS:=$(nproc 2>/dev/null || echo 2)}"
 : "${CLANG_DIR:=$ROOT/.cache/clang-r563880c}"
-: "${CLANG_URL:=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android16-qpr2-release/clang-r563880c.tar.gz}"
-: "${CLANG_EXPECT:=r563880c}"
+: "${CLANG_EXPECT:=r596125}"                 # r596125 = Clang 22.0.2（LOS 官方內核用的版本）；r563880c = Clang 21
+case "$CLANG_EXPECT" in
+	r596125) _clang_branch=android17-release ;;
+	*) _clang_branch=android16-qpr2-release ;;
+esac
+: "${CLANG_URL:=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$_clang_branch/clang-$CLANG_EXPECT.tar.gz}"
 : "${KBUILD_BUILD_USER:=minato}"
 : "${KBUILD_BUILD_HOST:=minatooplus13}"
 : "${WORK:=$ROOT/work}"
@@ -403,6 +408,17 @@ else
 fi
 
 # ======================================================================
+if [ "$ENABLE_BBRV3" = "1" ]; then
+	step "BBRv3：套用補丁"
+	for p in "$ROOT"/patches/bbrv3/*.patch; do
+		(cd "$KSRC" && git apply --check "$p") || die "BBRv3 補丁套不上：$(basename "$p")"
+		(cd "$KSRC" && git apply "$p")
+		ok "已套用 $(basename "$p")"
+	done
+	[ -f "$KSRC/net/ipv4/tcp_bbr3.c" ] || die "套完補丁沒有 net/ipv4/tcp_bbr3.c"
+fi
+
+# ======================================================================
 step "產生 .config"
 if [ "$COMPONENTS" = 1 ]; then
 	FRAGS=("$ROOT/configs/op13.config")
@@ -412,6 +428,7 @@ else
 fi
 [ "$ENABLE_BBG" = "1" ] && FRAGS+=("$ROOT/configs/bbg.config")
 [ "$ENABLE_RCU_LAZY" = "1" ] && FRAGS+=("$ROOT/configs/rcu-lazy.config")
+[ "$ENABLE_BBRV3" = "1" ] && FRAGS+=("$ROOT/configs/bbrv3.config")
 gen_config "$KSRC" "$KOUT" "${FRAGS[@]}"
 
 step "驗證關鍵選項"
@@ -440,7 +457,13 @@ fi
 want HZ 250
 want CFI_CLANG y
 want MODVERSIONS y
-want DEFAULT_TCP_CONG '"bbr"'
+if [ "$ENABLE_BBRV3" = "1" ]; then
+	want TCP_CONG_BBR3 y
+	want DEFAULT_TCP_CONG '"bbr3"'
+	want TCP_CONG_BBR y
+else
+	want DEFAULT_TCP_CONG '"bbr"'
+fi
 want LOCALVERSION '"-minatooplus13"'
 unset_ok LOCALVERSION_AUTO
 want DEBUG_INFO_BTF y
@@ -475,7 +498,7 @@ a, b = load(sys.argv[1]), load(sys.argv[2])
 # 允許變動的選項：元件本身、LTO/AutoFDO、版本字串、TCP 預設、tmpfs xattr、cmdline（rcu-lazy 開關）
 # MODULE_SCMVERSION 依賴 LOCALVERSION_AUTO：只影響編模組時的 modinfo，struct module 的 scmversion 欄位是無條件存在的
 allow = re.compile(r"^(KSU(_.*)?|KPM|BBG(_.*)?|LSM|LTO(_.*)?|HAS_LTO_CLANG|AUTOFDO_CLANG|"
-                   r"LOCALVERSION|LOCALVERSION_AUTO|MODULE_SCMVERSION|DEFAULT_BBR|DEFAULT_CUBIC|DEFAULT_TCP_CONG|"
+                   r"LOCALVERSION|LOCALVERSION_AUTO|MODULE_SCMVERSION|DEFAULT_BBR|DEFAULT_BBR3|TCP_CONG_BBR3|DEFAULT_CUBIC|DEFAULT_TCP_CONG|"
                    r"TMPFS_XATTR|TMPFS_POSIX_ACL|CMDLINE)$")
 lines, bad = [], []
 for k in sorted(set(a) | set(b)):
@@ -612,6 +635,19 @@ if unexpected:
     print("[x] 有預期外的新增符號：" + " ".join(unexpected), file=sys.stderr); sys.exit(1)
 PY
 	KMI_RESULT="pass $(cat "$REPORT/kmi-summary.txt")"
+
+	step "KMI 比對：結構體佈局（BTF）"
+	# 模組直接存取欄位時 CRC 不一定會變；確認常被模組存取的網路結構，每個原版欄位都還在原位
+	STRICT=(sock sk_buff inet_connection_sock tcp_sock tcp_skb_cb tcp_congestion_ops inet_sock tcp_request_sock)
+	if python3 "$ROOT/scripts/layout_check.py" "$KMI_OUT/vmlinux" "$KOUT/vmlinux" "$REPORT/layout-check.txt" 		"${STRICT[@]}" -- rate_sample tcp_bbr_info; then
+		ok "結構體佈局一致"
+		LAYOUT_RESULT=pass
+	elif [ "$ENABLE_BBRV3" = "1" ]; then
+		die "BBRv3 改變了結構體佈局（見 layout-check.txt）"
+	else
+		warn "結構體佈局有差異（不是 BBRv3 造成的，見 layout-check.txt）"
+		LAYOUT_RESULT=diff
+	fi
 	grep -q 'verified_unused=0 ' "$REPORT/kmi-summary.txt" || warn "KMI 有變動，但都在已驗證清單內（手機模組未引用）"
 	ok "KMI 一致"
 fi
@@ -670,6 +706,9 @@ component3_ref=$C3_REF
 component3=$C3_SHA
 component3_enabled=$ENABLE_BBG
 rcu_lazy=$ENABLE_RCU_LAZY
+bbrv3=$ENABLE_BBRV3
+compiler=$CLANG_EXPECT
+layout=${LAYOUT_RESULT:-skip}
 anykernel_tools=$AK3_TOOLS_SHA
 kmi=$KMI_RESULT
 EOF
