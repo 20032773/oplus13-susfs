@@ -96,7 +96,9 @@ build.sh 會自動檢查 uname、user@host、zip 檔名、kernel.string、txt �
   其他差異讓流程失敗（報告在 build-report/config-diff.txt）。
 
 ## 編譯器
-- AOSP Clang r563880c（Clang 21）：android16-qpr2-release 的 clang-r563880c.tar.gz。不要用 ZyCromerZ Clang。
+- 預設 AOSP Clang r596125（Clang 22.0.2，android17-release；LOS 官方內核和手機上的模組都用這個，2026-11-29 改用）。
+  workflow 的 clang_version 可切回 r563880c（Clang 21，android16-qpr2-release）。不要用 ZyCromerZ Clang。
+  AOSP main-kernel 另有 r614150（Clang 23）、r639965（Clang 24）：開發版，不用。
 - make：ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION=，只編 Image。
 - AutoFDO：CLANG_AUTOFDO_PROFILE=<內核絕對路徑>/android/gki/aarch64/afdo/kernel.afdo + CONFIG_AUTOFDO_CLANG=y。
 - 驗證：kernel/sched/.core.o.cmd 要有 -fprofile-sample-use 和 -flto=thin。
@@ -156,6 +158,14 @@ gh run download <run-id> -D out/run-<run-id>
 RCU lazy（configs/rcu-lazy.config）、BBRv3（WildKernels/kernel_patches android15-6.6 backport）、
 省電小補丁（WildKernels/kernel_patches/common：avoid_extra_s2idle_wake_attempts、minimise_wakeup_time、add_limitation_scaling_min_freq、
 disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核）。ADIOS 先不做。
+- BBRv3（2026-11-29，使用者同意在這一項破例規則 11）：patches/bbrv3/0001-bbrv3-android15-6.6.163.patch
+  = WildKernels（fatalcoder524）android15-6.6 KABI 版，改成適用 6.6.163（Kconfig 上下文、tcp_ack 第一個 TLP 呼叫點補 &rs、去掉一個註解錯字 hunk），
+  另補 bbr3_cwnd_event 的 NULL 檢查（bbr3_init 的 GFP_ATOMIC kmalloc 失敗時會 panic）。原補丁用 __GENKSYMS__ 包結構體修改，
+  所以加了 scripts/layout_check.py：用 pahole 讀兩份 vmlinux 的 BTF，sock/sk_buff/inet_connection_sock/tcp_sock/tcp_skb_cb/
+  tcp_congestion_ops/inet_sock/tcp_request_sock 每個原版欄位都要有相同位移與大小、總大小相同，否則失敗（報告 layout-check.txt）。
+  rate_sample（72→88）、tcp_bbr_info（20→52）尾端變大，只報告。sm8750-modules 原始碼搜不到 first_tx_mstamp / delivered_mstamp。
+  開關：workflow enable_bbrv3（預設關），configs/bbrv3.config：TCP_CONG_BBR3=y、預設 bbr3（bbr v1 保留）。
+- 手動觸發的 run 各自一個 concurrency group，可以同時編好幾版；排程只保留最新一次。
 ### C. 執行階段模組（和內核分開，中性命名）
 ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.kernel.post_boot-memory.sh 設定。
 需 swapoff → reset → comp_algorithm → disksize → mkswap → swapon，時機在 LOS 腳本之後。先跟使用者討論。
