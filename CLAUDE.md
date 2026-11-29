@@ -38,7 +38,7 @@ build.sh 會自動檢查 uname、user@host、zip 檔名、kernel.string、txt �
 6. 不加：-O3、Polly、Full LTO、BORE、LZ4KD 或任何改內核標頭的 ZRAM 補丁、HMBIRD/Fengchi、add_timeout_wakelocks_globally、force_tcp_nodelay、ext4 補丁（/data、/metadata 是 f2fs）。
 7. AnyKernel3 只寫 boot，絕不寫 xbl、abl、modem、super 或其他分區（anykernel.sh 只用 split_boot + flash_boot，不用 write_boot）。
 8. CONFIG_BBG_BLOCK_BOOT、CONFIG_BBG_BLOCK_RECOVERY 保持 n。
-9. 不幫使用者刷機、不執行 fastboot / adb 寫入指令；需要手機資訊時給指令讓使用者自己跑、貼結果。
+9. （2026-11-29 使用者取消原規則）可以直接執行 adb 指令（讀取、安裝 App 等）；刷寫分區（boot、fastboot、dd 到 by-name）前先跟使用者確認一句。
 10. 不自己 sudo 安裝套件；缺什麼列給使用者（Actions VM 裡用 apt 安裝不在此限）。
 11. 遇到 KMI 變動、補丁套不上、UAPI 版本對不上、或想改設計時，先停下來說明原因和選項，不要硬蓋過去（例如不要用 __GENKSYMS__ 掩蓋 CRC 變動）。
 12. 不把任何 token 或金鑰 commit 進 repo。
