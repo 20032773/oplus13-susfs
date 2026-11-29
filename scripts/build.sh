@@ -766,6 +766,7 @@ compiler=$CLANG_EXPECT
 layout=${LAYOUT_RESULT:-skip}
 anykernel_tools=$AK3_TOOLS_SHA
 kmi=$KMI_RESULT
+linux_version=$LINUX_VERSION
 EOF
 
 step "命名檢查"
