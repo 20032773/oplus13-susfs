@@ -55,12 +55,13 @@ on:
           - r563880c
         default: r596125
       cpu_tune:
-        description: "CPU 調校（-mtune，不改指令集）"
+        description: "CPU 最佳化（mcpu = 指令集 + 排程；mtune = 只排程）"
         type: choice
         options:
-          - oryon-1
+          - mcpu-oryon-1
+          - mtune-oryon-1
           - none
-        default: oryon-1
+        default: mcpu-oryon-1
       enable_kpm:
         description: "KPM（還要在管理器刷 zip 時勾選 KPM 修補）"
         type: boolean
@@ -182,7 +183,7 @@ jobs:
               echo "COMPONENTS=1"
               echo "ENABLE_BBRV3=0"
               echo "CLANG_EXPECT=r596125"
-              echo "CPU_TUNE=oryon-1"
+              echo "CPU_FLAG=-mcpu=oryon-1"
               echo "ENABLE_KPM=0"
               echo "ENABLE_NET_EXTRAS=0"
               echo "ENABLE_WQ_POWER_EFFICIENT=0"
@@ -201,7 +202,11 @@ jobs:
               echo "COMPONENTS=${{ inputs.components && 1 || 0 }}"
               echo "ENABLE_BBRV3=${{ inputs.enable_bbrv3 && 1 || 0 }}"
               echo "CLANG_EXPECT=${{ inputs.clang_version }}"
-              echo "CPU_TUNE=${{ inputs.cpu_tune != 'none' && inputs.cpu_tune || '' }}"
+              case "${{ inputs.cpu_tune }}" in
+                mcpu-oryon-1) echo "CPU_FLAG=-mcpu=oryon-1" ;;
+                mtune-oryon-1) echo "CPU_FLAG=-mtune=oryon-1" ;;
+                *) echo "CPU_FLAG=" ;;
+              esac
               echo "ENABLE_KPM=${{ inputs.enable_kpm && 1 || 0 }}"
               echo "ENABLE_NET_EXTRAS=${{ inputs.enable_net_extras && 1 || 0 }}"
               echo "ENABLE_WQ_POWER_EFFICIENT=${{ inputs.enable_wq_power_efficient && 1 || 0 }}"

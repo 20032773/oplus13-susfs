@@ -165,12 +165,15 @@ disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核
   tcp_congestion_ops/inet_sock/tcp_request_sock 每個原版欄位都要有相同位移與大小、總大小相同，否則失敗（報告 layout-check.txt）。
   rate_sample（72→88）、tcp_bbr_info（20→52）尾端變大，只報告。sm8750-modules 原始碼搜不到 first_tx_mstamp / delivered_mstamp。
   開關：workflow enable_bbrv3（預設關），configs/bbrv3.config：TCP_CONG_BBR3=y、預設 bbr3（bbr v1 保留）。
-- 2026-11-29 加入（各自開關、預設關）：CPU_TUNE=-mtune（預設 oryon-1，只改排程模型，不用 -mcpu 以免產生核心沒開的指令）、
+- 2026-11-29 加入（各自開關、預設關）：CPU_FLAG（workflow cpu_tune，預設 -mcpu=oryon-1；WildKernels 的 sm8750/sm8850 版本也用 -mcpu=oryon-1，
+  實機開機實績多，所以從 -mtune 改成 -mcpu；可選 mtune-oryon-1 或 none）、
   ENABLE_KPM（CONFIG_KPM=y；這版 component1 的 KPM 只是 KernelPatch 橋接，要用管理器刷 AnyKernel3 zip 並勾「KPM 修補」把 kpimg 打進 Image；
   6.6 的 kallsyms_lookup_name 已會去掉 .llvm. 後綴，不需要 davinci 那個 kallsyms 補丁）、ENABLE_NET_EXTRAS（CAKE + XT_TARGET_HL/TTL）、
   ENABLE_WQ_POWER_EFFICIENT（開機參數）。page-cluster 已是 0（LOS 設定）不用做。
   LZ4 1.9.4（davinci 版本把 LZ4_MEMORY_USAGE 改 10、改 LZ4_stream_t）不做：/vendor、/odm、/vendor_dlkm、/system_dlkm 是 erofs，
   讀取時用同一個 lib/lz4 解壓，出錯會讓系統分區讀不出來，收益只有 zram 小幅加速。
+- 2026-11-29 component1 builtin 同步到 57f6030c（caa5113e 之後 3 個 commit：sepolicy 修補要求 LOAD_POLICY 權限的安全修正、
+  selinux_hide 非匯出符號修正、KPM 預設 y），UAPI 仍是 6，main 仍停在 eeeb52ea（35100）。
 - 手動觸發的 run 各自一個 concurrency group，可以同時編好幾版；排程只保留最新一次。
 ### C. 執行階段模組（和內核分開，中性命名）
 ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.kernel.post_boot-memory.sh 設定。

@@ -92,7 +92,7 @@ gh run download <run-id> -R <帳號>/minatooplus13 -D out/run-<run-id>
 | `components` | 開 | 關 = 不加三個元件的純內核 |
 | `clang_version` | `r596125` | 編譯器（Clang 22）；可選 `r563880c`（Clang 21） |
 | `enable_bbrv3` | 關 | BBRv3，預設擁塞控制改 `bbr3` |
-| `cpu_tune` | `oryon-1` | `-mtune`（只改指令排程，不改指令集） |
+| `cpu_tune` | `mcpu-oryon-1` | `-mcpu=oryon-1`（指令集 + 排程）；也可選 `mtune-oryon-1` 或 `none` |
 | `enable_kpm` | 關 | KPM；刷機時要用管理器刷 zip 並勾選 KPM 修補 |
 | `enable_net_extras` | 關 | CAKE qdisc + iptables TTL/HL |
 | `enable_wq_power_efficient` | 關 | 開機參數 `workqueue.power_efficient=1` |

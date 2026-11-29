@@ -41,7 +41,7 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 [ "$COMPONENTS" = 1 ] || ENABLE_BBG=0
 : "${ENABLE_RCU_LAZY:=0}"
 : "${ENABLE_BBRV3:=0}"
-: "${CPU_TUNE:=}"                          # 例如 oryon-1：只加 -mtune（指令排程模型），不改指令集；空白 = 不加
+: "${CPU_FLAG:=}"                          # 例如 -mcpu=oryon-1（指令集 + 排程模型）或 -mtune=oryon-1（只排程）；空白 = 不加
 : "${ENABLE_KPM:=0}"                       # 1 = CONFIG_KPM=y（還要用管理器刷 zip 時勾選 KPM 修補才會生效）
 : "${ENABLE_NET_EXTRAS:=0}"                # 1 = CAKE qdisc + TTL/HL 改寫
 : "${ENABLE_WQ_POWER_EFFICIENT:=0}"        # 1 = 開機參數 workqueue.power_efficient=1                       # 1 = 套 patches/bbrv3，預設擁塞控制改 bbr3
@@ -270,9 +270,9 @@ need_tools
 setup_git_auth
 setup_shim
 setup_clang
-if [ -n "$CPU_TUNE" ]; then
-	echo 'int x;' | "$CLANG_DIR/bin/clang" --target=aarch64-linux-gnu -mtune="$CPU_TUNE" -Werror -x c -c - -o /dev/null 		|| die "編譯器不支援 -mtune=$CPU_TUNE"
-	log "CPU 調校：-mtune=$CPU_TUNE"
+if [ -n "$CPU_FLAG" ]; then
+	echo 'int x;' | "$CLANG_DIR/bin/clang" --target=aarch64-linux-gnu $CPU_FLAG -mgeneral-regs-only -Werror -x c -c - -o /dev/null 		|| die "編譯器不支援 $CPU_FLAG"
+	log "CPU 調校：$CPU_FLAG"
 fi
 log "JOBS=$JOBS  KBUILD_BUILD_USER=$KBUILD_BUILD_USER  KBUILD_BUILD_HOST=$KBUILD_BUILD_HOST"
 
@@ -549,7 +549,7 @@ AFDO="$KSRC/android/gki/aarch64/afdo/kernel.afdo"
 [ -f "$AFDO" ] || die "找不到 AutoFDO profile：$AFDO"
 SECONDS=0
 KCF=()
-[ -n "$CPU_TUNE" ] && KCF=(KCFLAGS="-mtune=$CPU_TUNE")
+[ -n "$CPU_FLAG" ] && KCF=(KCFLAGS="$CPU_FLAG")
 kmake "$KSRC" "$KOUT" -j"$JOBS" CLANG_AUTOFDO_PROFILE="$AFDO" "${KCF[@]}" Image
 log "編譯耗時 $((SECONDS / 60)) 分 $((SECONDS % 60)) 秒"
 IMAGE="$KOUT/arch/arm64/boot/Image"
@@ -583,9 +583,9 @@ probe="$KOUT/kernel/sched/.core.o.cmd"
 [ -f "$probe" ] || die "找不到 $probe"
 grep -q -- '-flto=thin' "$probe" || die "$probe 沒有 -flto=thin"
 grep -q -- '-fprofile-sample-use=' "$probe" || die "$probe 沒有 -fprofile-sample-use"
-if [ -n "$CPU_TUNE" ]; then
-	grep -q -- "-mtune=$CPU_TUNE" "$probe" || die "$probe 沒有 -mtune=$CPU_TUNE"
-	ok "含 -mtune=$CPU_TUNE 的 .o.cmd：$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- "-mtune=$CPU_TUNE" {} + | wc -l) 個"
+if [ -n "$CPU_FLAG" ]; then
+	grep -q -- "$CPU_FLAG" "$probe" || die "$probe 沒有 $CPU_FLAG"
+	ok "含 $CPU_FLAG 的 .o.cmd：$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- "$CPU_FLAG" {} + | wc -l) 個"
 fi
 n_lto=$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- '-flto=thin' {} + | wc -l)
 n_fdo=$(find "$KOUT" -name '*.o.cmd' -exec grep -l -- '-fprofile-sample-use=' {} + | wc -l)
@@ -741,7 +741,7 @@ component3=$C3_SHA
 component3_enabled=$ENABLE_BBG
 rcu_lazy=$ENABLE_RCU_LAZY
 bbrv3=$ENABLE_BBRV3
-cpu_tune=${CPU_TUNE:-none}
+cpu_flag=${CPU_FLAG:-none}
 kpm=$ENABLE_KPM
 net_extras=$ENABLE_NET_EXTRAS
 wq_power_efficient=$ENABLE_WQ_POWER_EFFICIENT
