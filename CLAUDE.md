@@ -190,4 +190,7 @@ ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.ker
 需 swapoff → reset → comp_algorithm → disksize → mkswap → swapon，時機在 LOS 腳本之後。先跟使用者討論。
 ### D. 每次更新
 - LOS OTA 會覆蓋 boot：從新的 /proc/version 抓 -g 後面的 hash 當 KERNEL_REF，在 Actions 重編、跑 KMI_CHECK，確認能開機後更新 versions.lock。
+- versions.lock（2026-12-02 verified=yes）= 8-正式版（6.6.163，run 46253916717）。base 在本專案 kernel/lineage-24.0-lts，
+  所以 lock 多一個 base_repo= 鍵，USE_LOCK 時 build.sh 用它取代 KERNEL_REPO。lock 只鎖 commit，編譯選項（bbrv3、kpm、cpu_tune…）
+  記在 lock 的註解裡，觸發時要選一樣的。這個分支不要 force-push 蓋掉 4aaf7bc3，否則 lock 抓不到。
 - 管理器更新：先 sync_components.sh 同步對應的 component1，確認 UAPI 一致再編。

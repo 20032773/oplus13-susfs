@@ -288,6 +288,12 @@ if [ "$USE_LOCK" = "1" ]; then
 	for v in KERNEL_SHA MODULES_SHA C1_SHA C1_MAIN_SHA C2_SHA C3_SHA; do
 		[ -n "${!v}" ] || die "versions.lock 缺少 $v 對應的 commit"
 	done
+	# base 不在 LOS 官方 repo 時（例如自己合併的 LTS 分支），lock 會用 base_repo 記錄來源
+	LOCK_BASE_REPO=$(sed -nE 's#^base_repo=(https://[^[:space:]]+)$#\1#p' "$LOCK_FILE" | head -n1)
+	if [ -n "$LOCK_BASE_REPO" ]; then
+		KERNEL_REPO=$LOCK_BASE_REPO
+		log "versions.lock 指定內核來源：$KERNEL_REPO"
+	fi
 	grep -qE '^verified=yes' "$LOCK_FILE" || warn "versions.lock 標記為尚未實機確認（verified 不是 yes）"
 	KERNEL_REF="lock"; MODULES_REF="lock"; C1_REF="lock"; C2_REF="lock"; C3_REF="lock"
 else
