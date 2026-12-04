@@ -47,6 +47,7 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${ENABLE_KPM:=0}"                       # 1 = CONFIG_KPM=y（還要用管理器刷 zip 時勾選 KPM 修補才會生效）
 : "${ENABLE_NET_EXTRAS:=0}"                # 1 = CAKE qdisc + TTL/HL 改寫
 : "${ENABLE_WQ_POWER_EFFICIENT:=0}"        # 1 = 開機參數 workqueue.power_efficient=1
+: "${POWER_PATCHES:=}"                     # 省電補丁（patches/power，逗號分隔）：s2idle、alarmtimer、minfreq_limit、cache_hot_buddy；空白 = 不加
 : "${KMI_CHECK:=1}"
 : "${KMI_BASE_REPO:=$LOS_KERNEL_REPO}"
 : "${KMI_BASE_REF:=}"                      # 空白：KERNEL_REPO 是 LOS 時用同一個 commit，否則用 lineage-24.0
@@ -492,6 +493,27 @@ if [ "$ENABLE_BBRV3" = "1" ]; then
 	[ -f "$KSRC/net/ipv4/tcp_bbr3.c" ] || die "套完補丁沒有 net/ipv4/tcp_bbr3.c"
 fi
 
+# 省電補丁：各自獨立、預設不加；實機一次只開一個比較耗電
+POWER_APPLIED=""
+if [ -n "${POWER_PATCHES//[ ,]/}" ]; then
+	step "省電補丁"
+	for name in ${POWER_PATCHES//,/ }; do
+		case "$name" in
+		s2idle) f=avoid_extra_s2idle_wake_attempts ;;   # 同一次休眠只喚醒 s2idle 一次
+		alarmtimer) f=minimise_wakeup_time ;;           # 鬧鐘快到時只保持喚醒到鬧鐘觸發（原本固定 2 秒）
+		minfreq_limit) f=scaling_min_freq_limit ;;      # 新增 scaling_min_freq_limit（預設不限制，要寫入數值才有作用）
+		cache_hot_buddy) f=disable_cache_hot_buddy ;;   # 排程功能 CACHE_HOT_BUDDY 預設關
+		*) die "不認得的省電補丁：$name（可用：s2idle、alarmtimer、minfreq_limit、cache_hot_buddy）" ;;
+		esac
+		case ",$POWER_APPLIED," in *",$name,"*) continue ;; esac
+		p="$ROOT/patches/power/$f.patch"
+		(cd "$KSRC" && git apply --check "$p") || die "省電補丁套不上：$f.patch"
+		(cd "$KSRC" && git apply "$p")
+		ok "已套用 $f.patch"
+		POWER_APPLIED="${POWER_APPLIED:+$POWER_APPLIED,}$name"
+	done
+fi
+
 # ======================================================================
 step "產生 .config"
 if [ "$COMPONENTS" = 1 ]; then
@@ -853,6 +875,7 @@ cpu_flag=${CPU_FLAG:-none}
 kpm=$ENABLE_KPM
 net_extras=$ENABLE_NET_EXTRAS
 wq_power_efficient=$ENABLE_WQ_POWER_EFFICIENT
+power_patches=${POWER_APPLIED:-none}
 compiler=$CLANG_EXPECT
 layout=${LAYOUT_RESULT:-skip}
 anykernel=$AK3_SHA

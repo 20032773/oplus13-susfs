@@ -1,0 +1,127 @@
+From: ztc1997 <dev@ztc1997.com>
+Subject: [PATCH] cpufreq: Add limitation on `scaling_min_freq`
+
+Limit user space boosts to adjust CPU frequencies too high to increase
+battery drain. Adds policyX/scaling_min_freq_limit (default: no limit).
+
+[minatooplus13: squash of add_limitation_scaling_min_freq and
+ re_write_limitation_scaling_min_freq from WildKernels/kernel_patches
+ common/, rebased on 6.6.163; slots use struct cpumask + spinlock,
+ writes are applied immediately via refresh_frequency_limits()]
+---
+diff --git a/drivers/cpufreq/cpufreq.c b/drivers/cpufreq/cpufreq.c
+index 7324068..2e9ff73 100644
+--- a/drivers/cpufreq/cpufreq.c
++++ b/drivers/cpufreq/cpufreq.c
+@@ -35,6 +35,55 @@
+ 
+ static LIST_HEAD(cpufreq_policy_list);
+ 
++/*
++ * scaling_min_freq_limit: upper bound for the aggregated minimum frequency
++ * (scaling_min_freq writes and boost requests). Kept per related_cpus mask
++ * so the value survives policy re-creation. UINT_MAX (default) = no limit.
++ */
++#define MIN_FREQ_LIMIT_SLOTS	4
++
++static struct {
++	struct cpumask cpus;
++	unsigned int limit;
++} min_freq_limit_slots[MIN_FREQ_LIMIT_SLOTS];
++static DEFINE_SPINLOCK(min_freq_limit_lock);
++
++static unsigned int get_min_freq_limit(const struct cpumask *cpus)
++{
++	unsigned int limit = UINT_MAX;
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&min_freq_limit_lock, flags);
++	for (i = 0; i < MIN_FREQ_LIMIT_SLOTS; i++) {
++		if (cpumask_equal(&min_freq_limit_slots[i].cpus, cpus)) {
++			limit = min_freq_limit_slots[i].limit;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&min_freq_limit_lock, flags);
++	return limit;
++}
++
++static int set_min_freq_limit(const struct cpumask *cpus, unsigned int limit)
++{
++	unsigned long flags;
++	int i, ret = -ENOSPC;
++
++	spin_lock_irqsave(&min_freq_limit_lock, flags);
++	for (i = 0; i < MIN_FREQ_LIMIT_SLOTS; i++) {
++		if (cpumask_empty(&min_freq_limit_slots[i].cpus) ||
++		    cpumask_equal(&min_freq_limit_slots[i].cpus, cpus)) {
++			cpumask_copy(&min_freq_limit_slots[i].cpus, cpus);
++			min_freq_limit_slots[i].limit = limit;
++			ret = 0;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&min_freq_limit_lock, flags);
++	return ret;
++}
++
+ /* Macros to iterate over CPU policies */
+ #define for_each_suitable_policy(__policy, __active)			 \
+ 	list_for_each_entry(__policy, &cpufreq_policy_list, policy_list) \
+@@ -793,6 +842,31 @@ static ssize_t store_##file_name					\
+ store_one(scaling_min_freq, min);
+ store_one(scaling_max_freq, max);
+ 
++static ssize_t show_scaling_min_freq_limit(struct cpufreq_policy *policy,
++					   char *buf)
++{
++	return sprintf(buf, "%u\n", get_min_freq_limit(policy->related_cpus));
++}
++
++static ssize_t store_scaling_min_freq_limit(struct cpufreq_policy *policy,
++					    const char *buf, size_t count)
++{
++	unsigned int val;
++	int ret;
++
++	ret = kstrtouint(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	ret = set_min_freq_limit(policy->related_cpus, val);
++	if (ret)
++		return ret;
++
++	/* store() already holds policy->rwsem: apply the new limit now */
++	refresh_frequency_limits(policy);
++	return count;
++}
++
+ /*
+  * show_cpuinfo_cur_freq - current CPU frequency as detected by hardware
+  */
+@@ -980,6 +1054,7 @@ cpufreq_freq_attr_ro(bios_limit);
+ cpufreq_freq_attr_ro(related_cpus);
+ cpufreq_freq_attr_ro(affected_cpus);
+ cpufreq_freq_attr_rw(scaling_min_freq);
++cpufreq_freq_attr_rw(scaling_min_freq_limit);
+ cpufreq_freq_attr_rw(scaling_max_freq);
+ cpufreq_freq_attr_rw(scaling_governor);
+ cpufreq_freq_attr_rw(scaling_setspeed);
+@@ -989,6 +1064,7 @@ static struct attribute *cpufreq_attrs[] = {
+ 	&cpuinfo_max_freq.attr,
+ 	&cpuinfo_transition_latency.attr,
+ 	&scaling_min_freq.attr,
++	&scaling_min_freq_limit.attr,
+ 	&scaling_max_freq.attr,
+ 	&affected_cpus.attr,
+ 	&related_cpus.attr,
+@@ -2635,6 +2711,7 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
+ 	 */
+ 	new_data.min = freq_qos_read_value(&policy->constraints, FREQ_QOS_MIN);
+ 	new_data.max = freq_qos_read_value(&policy->constraints, FREQ_QOS_MAX);
++	new_data.min = min(new_data.min, get_min_freq_limit(policy->related_cpus));
+ 
+ 	pr_debug("setting new policy for CPU %u: %u - %u kHz\n",
+ 		 new_data.cpu, new_data.min, new_data.max);

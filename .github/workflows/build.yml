@@ -78,6 +78,10 @@ on:
         description: "RCU lazy（實驗）"
         type: boolean
         default: false
+      power_patches:
+        description: "省電補丁（逗號分隔：s2idle、alarmtimer、minfreq_limit、cache_hot_buddy；空白 = 不加）"
+        default: ""
+        required: false
       use_cache:
         description: "編譯快取 ccache（設定和上次一樣時才有效；關 = 全部重新編譯）"
         type: boolean
@@ -179,6 +183,8 @@ jobs:
           persist-credentials: false
 
       - name: 準備參數
+        env:
+          POWER_INPUT: ${{ inputs.power_patches }}
         run: |
           set -euo pipefail
           # KERNEL_REPO 不放在 workflow 層級的 env，這裡寫進 GITHUB_ENV 才能被手動選項覆蓋
@@ -203,6 +209,7 @@ jobs:
               echo "ENABLE_NET_EXTRAS=1"
               echo "ENABLE_WQ_POWER_EFFICIENT=1"
               echo "USE_CCACHE=1"
+              echo "POWER_PATCHES="
             } >> "$GITHUB_ENV"
           else
             {
@@ -227,6 +234,8 @@ jobs:
               echo "ENABLE_NET_EXTRAS=${{ inputs.enable_net_extras && 1 || 0 }}"
               echo "ENABLE_WQ_POWER_EFFICIENT=${{ inputs.enable_wq_power_efficient && 1 || 0 }}"
               echo "USE_CCACHE=${{ inputs.use_cache && 1 || 0 }}"
+              # 只留小寫英數、底線、逗號（名稱由 build.sh 檢查）
+              echo "POWER_PATCHES=$(printf '%s' "$POWER_INPUT" | tr -cd 'a-z0-9_,')"
             } >> "$GITHUB_ENV"
             case "${{ inputs.kernel_repo }}" in
               "") ;;

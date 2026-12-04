@@ -1,0 +1,32 @@
+From: Andrzej Perczak <linux@andrzejperczak.com>
+Subject: [PATCH] alarmtimer: Minimize wakeup time
+
+Alarmtimer sets its wakeup timeout to 2s no matter the actual time
+to nearest timer expiration. This can cause device to be awake for more
+than needed. Set the wakeup timeout to min + 1 ms instead.
+
+Signed-off-by: Andrzej Perczak <linux@andrzejperczak.com>
+Signed-off-by: Zlatan Radovanovic <zlatan.radovanovic@fet.ba>
+[minatooplus13: from WildKernels/kernel_patches common/, rebased on 6.6.163;
+ clamp the timeout to 1 ms .. 2 s so an already-due alarm (min <= 0) can't
+ turn into a huge unsigned timeout]
+---
+diff --git a/kernel/time/alarmtimer.c b/kernel/time/alarmtimer.c
+index 2816c3a..e394dbc 100644
+--- a/kernel/time/alarmtimer.c
++++ b/kernel/time/alarmtimer.c
+@@ -280,7 +280,13 @@ static int alarmtimer_suspend(struct device *dev)
+ 		return 0;
+ 
+ 	if (ktime_to_ns(min) < 2 * NSEC_PER_SEC) {
+-		pm_wakeup_event(dev, 2 * MSEC_PER_SEC);
++		/*
++		 * Stay awake only until the soonest alarm fires (+1 ms margin)
++		 * instead of a fixed 2 s. min can be <= 0 when the alarm is
++		 * already due, so keep the timeout within 1 ms .. 2 s.
++		 */
++		pm_wakeup_event(dev, clamp_t(s64, ktime_to_ms(min) + 1,
++					     1, 2 * MSEC_PER_SEC));
+ 		return -EBUSY;
+ 	}
+ 
