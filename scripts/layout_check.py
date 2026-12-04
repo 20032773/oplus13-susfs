@@ -6,10 +6,13 @@ KMI 比對只看匯出符號的 CRC；模組直接存取結構體欄位時（inl
 仍然有「相同位移、相同大小」的欄位（名稱可以不同，例如原本的保留位元被拿去用），
 而且結構體總大小不變。
 
-用法：layout_check.py <原版 vmlinux> <新版 vmlinux> <報告檔> <嚴格結構...> -- <只報告的結構...>
+用法：layout_check.py <原版 vmlinux 或 .json> <新版 vmlinux> <報告檔> <嚴格結構...> -- <只報告的結構...>
 嚴格結構不一致 → 結束碼 1；只報告的結構只寫進報告。
+
+layout_check.py dump <vmlinux> <輸出 .json> <結構...>
+把結構體的 pahole 輸出存成 JSON（原版內核的比對資料可以快取，不用每次重編原版）。
 """
-import re, subprocess, sys
+import json, re, subprocess, sys
 
 COMMENT = re.compile(r"/\*\s*(\d+)(?::\s*(\d+))?\s+(\d+)\s*\*/\s*$")
 SIZE = re.compile(r"/\*\s*size:\s*(\d+)")
@@ -20,6 +23,25 @@ def pahole(vmlinux, name):
                        capture_output=True, text=True)
     out = r.stdout.strip()
     return out if out else None
+
+
+def source(path):
+    """回傳「結構名稱 → pahole 輸出」的函式；.json 是事先存好的原版資料。"""
+    if path.endswith(".json"):
+        with open(path, encoding="utf-8") as fp:
+            saved = json.load(fp)["structs"]
+
+        def lookup(name):
+            if name not in saved:
+                sys.exit(f"[x] {path} 沒有結構 {name} 的資料（快取的結構清單和這次不同）")
+            return saved[name]
+        return lookup
+    return lambda name: pahole(path, name)
+
+
+def dump(vmlinux, out, names):
+    with open(out, "w", encoding="utf-8") as fp:
+        json.dump({"structs": {n: pahole(vmlinux, n) for n in names}}, fp, ensure_ascii=False, indent=1)
 
 
 def parse(text):
@@ -41,6 +63,9 @@ def parse(text):
 
 
 def main():
+    if sys.argv[1:2] == ["dump"]:
+        dump(sys.argv[2], sys.argv[3], sys.argv[4:])
+        return
     base, ours, report = sys.argv[1:4]
     rest = sys.argv[4:]
     if "--" in rest:
@@ -49,8 +74,9 @@ def main():
         strict, soft = rest, []
     bad = False
     lines = []
+    base_of = source(base)
     for name in strict + soft:
-        tb, to = pahole(base, name), pahole(ours, name)
+        tb, to = base_of(name), pahole(ours, name)
         tag = "嚴格" if name in strict else "報告"
         if tb is None and to is None:
             lines.append(f"[{tag}] {name}: 兩邊的 BTF 都沒有這個結構，略過")

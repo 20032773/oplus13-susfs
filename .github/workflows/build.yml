@@ -78,6 +78,10 @@ on:
         description: "RCU lazy（實驗）"
         type: boolean
         default: false
+      use_cache:
+        description: "編譯快取 ccache（設定和上次一樣時才有效；關 = 全部重新編譯）"
+        type: boolean
+        default: true
       create_release:
         description: "建立私人 Release"
         type: boolean
@@ -115,7 +119,7 @@ jobs:
     steps:
       - name: 取出專案（計算腳本與設定的雜湊）
         if: github.event_name == 'schedule'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -146,7 +150,7 @@ jobs:
       - name: 查詢是否已編過
         id: seen
         if: github.event_name == 'schedule'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .seen
           key: ${{ steps.refs.outputs.key }}
@@ -167,10 +171,10 @@ jobs:
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 150
     steps:
       - name: 取出專案
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -198,6 +202,7 @@ jobs:
               echo "ENABLE_KPM=1"
               echo "ENABLE_NET_EXTRAS=1"
               echo "ENABLE_WQ_POWER_EFFICIENT=1"
+              echo "USE_CCACHE=1"
             } >> "$GITHUB_ENV"
           else
             {
@@ -221,6 +226,7 @@ jobs:
               echo "ENABLE_KPM=${{ inputs.enable_kpm && 1 || 0 }}"
               echo "ENABLE_NET_EXTRAS=${{ inputs.enable_net_extras && 1 || 0 }}"
               echo "ENABLE_WQ_POWER_EFFICIENT=${{ inputs.enable_wq_power_efficient && 1 || 0 }}"
+              echo "USE_CCACHE=${{ inputs.use_cache && 1 || 0 }}"
             } >> "$GITHUB_ENV"
             case "${{ inputs.kernel_repo }}" in
               "") ;;
@@ -255,12 +261,12 @@ jobs:
       - name: 安裝編譯套件
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio zip unzip gawk lld dwarves >/dev/null
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev cpio zip unzip gawk lld dwarves ccache >/dev/null
           pahole --version
 
       - name: 還原 Clang 快取
         id: clang-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: .cache/clang-${{ env.CLANG_EXPECT }}
           key: clang-${{ env.CLANG_EXPECT }}-v1
@@ -282,17 +288,58 @@ jobs:
 
       - name: 儲存 Clang 快取
         if: steps.clang-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .cache/clang-${{ env.CLANG_EXPECT }}
           key: clang-${{ env.CLANG_EXPECT }}-v1
+
+      # KMI 比對用的原版資料：原版沒變就不用重編（build.sh 會比對 key，不符才重編）
+      - name: 還原 KMI 原版快取
+        if: env.KMI_CHECK == '1'
+        uses: actions/cache/restore@v6
+        with:
+          path: .cache/kmi-base
+          key: kmi-base-v1-${{ github.run_id }}
+          restore-keys: kmi-base-v1-
+
+      - name: 還原 ccache
+        if: env.USE_CCACHE == '1'
+        uses: actions/cache/restore@v6
+        with:
+          path: .cache/ccache
+          key: ccache-v1-${{ env.CLANG_EXPECT }}-${{ github.run_id }}
+          restore-keys: ccache-v1-${{ env.CLANG_EXPECT }}-
 
       - name: 執行編譯腳本
         env:
           GIT_AUTH_TOKEN: ${{ vars.C1_REPO != '' && secrets.MIRROR_TOKEN || github.token }}
           CLANG_DIR: ${{ github.workspace }}/.cache/clang-${{ env.CLANG_EXPECT }}
           OUT_DIR: ${{ github.workspace }}/out
+          KMI_CACHE_DIR: ${{ github.workspace }}/.cache/kmi-base
+          CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
         run: bash scripts/build.sh
+
+      - name: 讀取快取狀態
+        id: cachestate
+        if: always()
+        run: |
+          cat out/kmi-base.env >> "$GITHUB_OUTPUT" 2>/dev/null || true
+          cat out/ccache.env >> "$GITHUB_OUTPUT" 2>/dev/null || true
+
+      - name: 儲存 KMI 原版快取
+        if: always() && steps.cachestate.outputs.KMI_BASE_STATE == 'built'
+        uses: actions/cache/save@v6
+        with:
+          path: .cache/kmi-base
+          key: kmi-base-v1-${{ steps.cachestate.outputs.KMI_BASE_KEY }}
+
+      # 只有改變夠多（未命中超過 300 個檔案）才存新的 ccache，避免每次都上傳 1 GB 以上
+      - name: 儲存 ccache
+        if: always() && env.USE_CCACHE == '1' && steps.cachestate.outputs.CCACHE_MISS != '' && fromJSON(steps.cachestate.outputs.CCACHE_MISS) > 300
+        uses: actions/cache/save@v6
+        with:
+          path: .cache/ccache
+          key: ccache-v1-${{ env.CLANG_EXPECT }}-${{ github.run_id }}
 
       - name: 讀取輸出名稱
         id: meta
@@ -301,7 +348,7 @@ jobs:
 
       - name: 上傳刷機包
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.meta.outputs.FULL_NAME }}
           path: |
@@ -310,14 +357,16 @@ jobs:
             out/${{ steps.meta.outputs.FULL_NAME }}.txt
           if-no-files-found: error
           compression-level: 0
+          retention-days: ${{ github.event_name == 'schedule' && 14 || 90 }}
 
       - name: 上傳編譯報告
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: minatooplus13-build-report
           path: out/report/
           if-no-files-found: warn
+          retention-days: ${{ github.event_name == 'schedule' && 14 || 30 }}
 
       - name: 建立私人 Release
         if: success() && github.event_name == 'workflow_dispatch' && inputs.create_release
@@ -335,7 +384,7 @@ jobs:
 
       - name: 儲存紀錄
         if: success() && github.event_name == 'schedule'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: .seen
           key: ${{ needs.check.outputs.key }}

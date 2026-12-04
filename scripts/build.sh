@@ -35,6 +35,8 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${AK3_REF:=master}"
 # 一加 13（SM8750）的 CPU 不能執行 32 位元程式，master 附的工具是 32 位元，要換成官方 arm64-tools 分支
 : "${AK3_TOOLS_REF:=arm64-tools}"
+: "${USE_CCACHE:=0}"                       # 1 = 主要內核用 ccache（設定完全相同時才有效，例如每晚的正式組合）
+: "${THINLTO_JOBS:=$(nproc 2>/dev/null || echo 2)}"  # ThinLTO 平行數；lld 預設只用「實體核心數」
 : "${MANAGER_UAPI:=6}"
 : "${ENABLE_BBG:=1}"
 : "${COMPONENTS:=1}"                      # 0 = 純內核：不整合三個元件（升級基底後先測這版）
@@ -66,6 +68,8 @@ esac
 : "${KBUILD_BUILD_HOST:=minatooplus13}"
 : "${WORK:=$ROOT/work}"
 : "${OUT_DIR:=$ROOT/out}"
+: "${CCACHE_DIR:=$ROOT/.cache/ccache}"
+: "${KMI_CACHE_DIR:=$ROOT/.cache/kmi-base}"  # 原版內核的比對資料（symvers + 結構體佈局）；同一組原版就不用重編
 : "${BUILD_TZ:=Asia/Taipei}"
 : "${GIT_AUTH_TOKEN:=}"                    # 讀取私人鏡像 repo 用；不會印出來
 : "${C1_ONLINE_HOST:=git.zako.shirkneko.top}" # 編譯時擋掉對這個主機的連線（避免卡住、讓版本號固定）
@@ -83,7 +87,7 @@ KMI_OUT="$WORK/out-kmi"
 SHIM="$WORK/shim"
 
 mkdir -p "$WORK" "$OUT_DIR" "$REPORT"
-rm -f "$REPORT"/* "$OUT_DIR"/*.zip "$OUT_DIR"/*.config "$OUT_DIR"/*.txt "$OUT_DIR"/build.env 2>/dev/null || true
+rm -f "$REPORT"/* "$OUT_DIR"/*.zip "$OUT_DIR"/*.config "$OUT_DIR"/*.txt "$OUT_DIR"/*.env 2>/dev/null || true
 exec > >(tee -a "$LOG") 2>&1
 
 CURRENT_STEP="初始化"
@@ -161,6 +165,40 @@ EOF
 	export PATH="$SHIM:$PATH"
 }
 
+# 編譯器 / 連結器包裝（放在 $SHIM，只透過 kmake 的 CC= / LD= 使用）
+KMAKE_TOOLS=()
+setup_wrappers() {
+	# ThinLTO 平行數：lld 預設用實體核心數，2 vCPU 的機器若是 1 核 2 執行緒就只會開 1 條
+	cat > "$SHIM/ld-jobs" <<EOF
+#!/bin/sh
+exec ld.lld "\$@" --thinlto-jobs=$THINLTO_JOBS
+EOF
+	chmod +x "$SHIM/ld-jobs"
+	KMAKE_TOOLS=(LD="$SHIM/ld-jobs")
+	log "CPU：$(nproc) 個執行緒，每核 $(lscpu 2>/dev/null | sed -nE 's/^Thread\(s\) per core:[[:space:]]*//p') 執行緒；ThinLTO 平行數 $THINLTO_JOBS"
+	[ "$USE_CCACHE" = 1 ] || return 0
+	command -v ccache >/dev/null || die "USE_CCACHE=1 但找不到 ccache"
+	cat > "$SHIM/cc-cache" <<'EOF'
+#!/bin/sh
+# 用 .incbin 嵌入其他檔案的原始檔（configs.c、system_certificates.S、vdso…）不走 ccache：
+# ccache 只追蹤原始檔與標頭，被嵌入的檔案變了它看不出來（upstream 拿掉 ThinLTO 快取也是同一個原因）
+for a in "$@"; do
+	case "$a" in
+	*.c|*.S) if [ -f "$a" ] && grep -qi incbin "$a"; then exec clang "$@"; fi ;;
+	esac
+done
+exec ccache clang "$@"
+EOF
+	chmod +x "$SHIM/cc-cache"
+	KMAKE_TOOLS+=(CC="$SHIM/cc-cache")
+	mkdir -p "$CCACHE_DIR"
+	# compiler_check 用版本字串，不用每次對 clang 執行檔算雜湊；generated 標頭每次都是新檔，放寬 mtime 檢查（內容仍會比對）
+	export CCACHE_DIR CCACHE_BASEDIR="$WORK" CCACHE_COMPILERCHECK="string:$CLANG_VERSION" \
+		CCACHE_SLOPPINESS=include_file_mtime,include_file_ctime CCACHE_MAXSIZE=3G
+	ccache --zero-stats >/dev/null
+	log "ccache：$(ccache --version | head -n1)，快取 $(du -sh "$CCACHE_DIR" 2>/dev/null | cut -f1)"
+}
+
 setup_clang() {
 	if [ ! -x "$CLANG_DIR/bin/clang" ]; then
 		log "下載 Clang：$CLANG_URL"
@@ -185,7 +223,7 @@ setup_clang() {
 resolve_ref() {
 	local repo=$1 ref=$2 prefix=${3:-} out sha="" owner name
 	if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then echo "$ref"; return 0; fi
-	out=$(git ls-remote "$repo" "refs/heads/$prefix$ref" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}") ||
+	out=$(retry git ls-remote "$repo" "refs/heads/$prefix$ref" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}") ||
 		die "git ls-remote 失敗：$repo"
 	[ -n "$prefix" ] && sha=$(awk -v r="refs/heads/$prefix$ref" '$2==r{print $1}' <<<"$out")
 	[ -n "$sha" ] || sha=$(awk -v r="refs/tags/$ref^{}" '$2==r{print $1}' <<<"$out")
@@ -213,9 +251,10 @@ fetch_shallow() {
 		git -C "$dir" remote set-url origin "$repo"
 	fi
 	if ! git -C "$dir" cat-file -e "$sha^{commit}" 2>/dev/null; then
-		if ! git -C "$dir" fetch -q --depth=1 origin "$sha"; then
+		# 網路偶爾失敗時先重抓一次；伺服器不接受用 commit 抓時才改抓完整分支
+		if ! git -C "$dir" fetch -q --depth=1 origin "$sha" && ! { sleep 10; git -C "$dir" fetch -q --depth=1 origin "$sha"; }; then
 			warn "無法直接抓 commit $sha，改抓完整分支"
-			git -C "$dir" fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+			retry git -C "$dir" fetch -q origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
 		fi
 	fi
 	git -C "$dir" checkout -q -f --detach "$sha"
@@ -232,15 +271,15 @@ fetch_full() {
 	git -C "$dir" remote add origin "$repo"
 	# 之後元件 setup.sh 裡的 git pull 也只會碰到同一組分支
 	git -C "$dir" config remote.origin.fetch "+refs/heads/$prefix*:refs/remotes/origin/*"
-	git -C "$dir" fetch -q origin
-	[ -n "$prefix" ] || git -C "$dir" fetch -q origin '+refs/tags/*:refs/tags/*'
+	retry git -C "$dir" fetch -q origin
+	[ -n "$prefix" ] || retry git -C "$dir" fetch -q origin '+refs/tags/*:refs/tags/*'
 }
 
 # --------------------------------- 設定 ---------------------------------
 # kmake <src> <out> [參數...]
 kmake() {
 	local src=$1 out=$2; shift 2
-	make -C "$src" O="$out" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= "$@"
+	make -C "$src" O="$out" ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION= "${KMAKE_TOOLS[@]}" "$@"
 }
 
 # gen_config <src> <out> [我們的 fragment...]：照 LOS kernel.mk 的方式產生 .config
@@ -270,6 +309,7 @@ need_tools
 setup_git_auth
 setup_shim
 setup_clang
+setup_wrappers
 if [ -n "$CPU_FLAG" ]; then
 	echo 'int x;' | "$CLANG_DIR/bin/clang" --target=aarch64-linux-gnu $CPU_FLAG -mgeneral-regs-only -Werror -x c -c - -o /dev/null ||
 		die "編譯器不支援 $CPU_FLAG"
@@ -295,6 +335,10 @@ if [ "$USE_LOCK" = "1" ]; then
 		log "versions.lock 指定內核來源：$KERNEL_REPO"
 	fi
 	grep -qE '^verified=yes' "$LOCK_FILE" || warn "versions.lock 標記為尚未實機確認（verified 不是 yes）"
+	# AnyKernel3 也照 lock（舊的 lock 沒有這兩行時沿用 master / arm64-tools）
+	ak3_lock=$(lock_get anykernel); ak3_tools_lock=$(lock_get anykernel_tools)
+	[ -n "$ak3_lock" ] && AK3_REF=$ak3_lock
+	[ -n "$ak3_tools_lock" ] && AK3_TOOLS_REF=$ak3_tools_lock
 	KERNEL_REF="lock"; MODULES_REF="lock"; C1_REF="lock"; C2_REF="lock"; C3_REF="lock"
 else
 	KERNEL_SHA=$(resolve_ref "$KERNEL_REPO" "$KERNEL_REF")
@@ -572,8 +616,18 @@ AFDO="$KSRC/android/gki/aarch64/afdo/kernel.afdo"
 SECONDS=0
 KCF=()
 [ -n "$CPU_FLAG" ] && KCF=(KCFLAGS="$CPU_FLAG")
+# AutoFDO profile 的內容也算進 ccache 的雜湊（profile 換了就不會拿到舊的物件檔）
+export CCACHE_EXTRAFILES="$AFDO"
 kmake "$KSRC" "$KOUT" -j"$JOBS" CLANG_AUTOFDO_PROFILE="$AFDO" "${KCF[@]}" Image
 log "編譯耗時 $((SECONDS / 60)) 分 $((SECONDS % 60)) 秒"
+if [ "$USE_CCACHE" = 1 ]; then
+	ccache_stat() { ccache --print-stats 2>/dev/null | awk -v k="$1" '$1==k{print $2}' || true; }
+	cc_dh=$(ccache_stat direct_cache_hit); cc_ph=$(ccache_stat preprocessed_cache_hit); cc_miss=$(ccache_stat cache_miss)
+	cc_miss=${cc_miss:-0}
+	log "ccache：命中 $(( ${cc_dh:-0} + ${cc_ph:-0} ))、未命中 $cc_miss，快取 $(du -sh "$CCACHE_DIR" | cut -f1)"
+	# workflow 看未命中數決定要不要存新的快取
+	printf 'CCACHE_MISS=%s\n' "$cc_miss" > "$OUT_DIR/ccache.env"
+fi
 IMAGE="$KOUT/arch/arm64/boot/Image"
 [ -f "$IMAGE" ] || die "沒有產生 Image"
 log "Image 大小：$(du -h "$IMAGE" | cut -f1)"
@@ -627,23 +681,53 @@ ok "uname -r = $img_release"
 
 # ======================================================================
 KMI_RESULT="skipped"
+KMI_BASE_STATE=skipped
+# 結構體佈局比對：嚴格（不一致就失敗）與只報告的結構
+LAYOUT_STRICT=(sock sk_buff inet_connection_sock tcp_sock tcp_skb_cb tcp_congestion_ops inet_sock tcp_request_sock)
+LAYOUT_SOFT=(rate_sample tcp_bbr_info)
 if [ "$KMI_CHECK" = "1" ]; then
-	step "KMI 比對：編譯原版內核"
+	step "KMI 比對：原版內核"
 	KMI_BASE_SHA=$(resolve_ref "$KMI_BASE_REPO" "$KMI_BASE_REF")
 	KMI_MOD_SHA=$(resolve_ref "$KMI_BASE_MODULES_REPO" "$KMI_BASE_MODULES_REF")
 	log "原版內核 $KMI_BASE_REF  $KMI_BASE_SHA"
 	log "原版 modules $KMI_MOD_SHA"
-	fetch_shallow "$KMI_KSRC" "$KMI_BASE_REPO" "$KMI_BASE_SHA"
-	fetch_shallow "$KMI_SRC/sm8750-modules" "$KMI_BASE_MODULES_REPO" "$KMI_MOD_SHA"
-	gen_config "$KMI_KSRC" "$KMI_OUT"
-	SECONDS=0
-	kmake "$KMI_KSRC" "$KMI_OUT" -j"$JOBS" Image
-	log "原版編譯耗時 $((SECONDS / 60)) 分 $((SECONDS % 60)) 秒"
+	# 原版的比對資料只取決於：原版與 modules 的 commit、編譯器、pahole、產生設定與編譯的方式、要比對的結構。
+	# 這些都一樣時直接用快取（每晚的原版通常沒變，省掉約 28 分鐘）
+	kmi_recipe=$({ declare -f gen_config kmake; cat "$ROOT/scripts/layout_check.py"; echo "${LAYOUT_STRICT[*]} | ${LAYOUT_SOFT[*]}"; } | sha256sum | cut -c1-12)
+	KMI_BASE_KEY=$(printf '%s-%s-%s-%s-%s' "${KMI_BASE_SHA:0:12}" "${KMI_MOD_SHA:0:12}" "$CLANG_EXPECT" "$(pahole --version)" "$kmi_recipe" | tr -c 'A-Za-z0-9._-' '_')
+	# 每組原版各放一個子目錄（快取裡最多留 3 組），換 KMI_BASE_REF 再換回來也不用重編
+	KMI_BASE_DIR="$KMI_CACHE_DIR/$KMI_BASE_KEY"
+	KMI_BASE_SYMVERS="$KMI_BASE_DIR/vmlinux.symvers"
+	KMI_BASE_LAYOUT="$KMI_BASE_DIR/layout.json"
+	if [ -s "$KMI_BASE_SYMVERS" ] && [ -s "$KMI_BASE_LAYOUT" ]; then
+		ok "原版比對資料用快取（$KMI_BASE_KEY），不重編原版"
+		KMI_BASE_STATE=cache
+	else
+		log "快取裡沒有這組原版（$KMI_BASE_KEY），重新編譯"
+		fetch_shallow "$KMI_KSRC" "$KMI_BASE_REPO" "$KMI_BASE_SHA"
+		fetch_shallow "$KMI_SRC/sm8750-modules" "$KMI_BASE_MODULES_REPO" "$KMI_MOD_SHA"
+		gen_config "$KMI_KSRC" "$KMI_OUT"
+		SECONDS=0
+		# 原版不進 ccache（設定不同、很少重編，只會占掉主要內核的快取空間）
+		(export CCACHE_DISABLE=1; kmake "$KMI_KSRC" "$KMI_OUT" -j"$JOBS" Image)
+		log "原版編譯耗時 $((SECONDS / 60)) 分 $((SECONDS % 60)) 秒"
+		[ -f "$KMI_OUT/vmlinux.symvers" ] || die "找不到 $KMI_OUT/vmlinux.symvers"
+		# 先寫到暫存目錄，兩個檔都產生成功才改名（中途失敗不會留下不完整的快取）
+		rm -rf "$KMI_BASE_DIR" "$KMI_BASE_DIR.tmp"; mkdir -p "$KMI_BASE_DIR.tmp"
+		cp "$KMI_OUT/vmlinux.symvers" "$KMI_BASE_DIR.tmp/vmlinux.symvers"
+		python3 "$ROOT/scripts/layout_check.py" dump "$KMI_OUT/vmlinux" "$KMI_BASE_DIR.tmp/layout.json" "${LAYOUT_STRICT[@]}" "${LAYOUT_SOFT[@]}"
+		mv "$KMI_BASE_DIR.tmp" "$KMI_BASE_DIR"
+		# 只留最新的 3 組
+		find "$KMI_CACHE_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +4 | cut -d' ' -f2- |
+			while IFS= read -r old; do rm -rf "$old"; done
+		KMI_BASE_STATE=built
+	fi
+	# workflow 看這個檔決定要不要把新的原版資料存進快取（後面的步驟失敗也照存）
+	printf 'KMI_BASE_STATE=%s\nKMI_BASE_KEY=%s\n' "$KMI_BASE_STATE" "$KMI_BASE_KEY" > "$OUT_DIR/kmi-base.env"
 
 	step "KMI 比對：vmlinux.symvers"
 	[ -f "$KOUT/vmlinux.symvers" ] || die "找不到 $KOUT/vmlinux.symvers"
-	[ -f "$KMI_OUT/vmlinux.symvers" ] || die "找不到 $KMI_OUT/vmlinux.symvers"
-	python3 - "$KMI_OUT/vmlinux.symvers" "$KOUT/vmlinux.symvers" "$REPORT" "$KMI_VERIFIED" <<'PY'
+	python3 - "$KMI_BASE_SYMVERS" "$KOUT/vmlinux.symvers" "$REPORT" "$KMI_VERIFIED" <<'PY'
 import os, re, sys
 def load(p):
     d = {}
@@ -694,9 +778,8 @@ PY
 
 	step "KMI 比對：結構體佈局（BTF）"
 	# 模組直接存取欄位時 CRC 不一定會變；確認常被模組存取的網路結構，每個原版欄位都還在原位
-	STRICT=(sock sk_buff inet_connection_sock tcp_sock tcp_skb_cb tcp_congestion_ops inet_sock tcp_request_sock)
-	if python3 "$ROOT/scripts/layout_check.py" "$KMI_OUT/vmlinux" "$KOUT/vmlinux" "$REPORT/layout-check.txt" \
-		"${STRICT[@]}" -- rate_sample tcp_bbr_info; then
+	if python3 "$ROOT/scripts/layout_check.py" "$KMI_BASE_LAYOUT" "$KOUT/vmlinux" "$REPORT/layout-check.txt" \
+		"${LAYOUT_STRICT[@]}" -- "${LAYOUT_SOFT[@]}"; then
 		ok "結構體佈局一致"
 		LAYOUT_RESULT=pass
 	elif [ "$ENABLE_BBRV3" = "1" ]; then
@@ -713,7 +796,9 @@ fi
 step "打包"
 STAMP=$(TZ="$BUILD_TZ" date +%Y%m%d-%H%M)
 FULL="${NAME}-${KVER}-${STAMP}"
-fetch_shallow "$WORK/ak3" "$AK3_REPO" "$(resolve_ref "$AK3_REPO" "$AK3_REF")"
+AK3_SHA=$(resolve_ref "$AK3_REPO" "$AK3_REF")
+fetch_shallow "$WORK/ak3" "$AK3_REPO" "$AK3_SHA"
+log "AnyKernel3：$AK3_REF $AK3_SHA"
 PKG="$WORK/pkg"
 rm -rf "$PKG"; mkdir -p "$PKG"
 cp -r "$WORK/ak3/tools" "$WORK/ak3/META-INF" "$WORK/ak3/LICENSE" "$PKG/"
@@ -770,8 +855,10 @@ net_extras=$ENABLE_NET_EXTRAS
 wq_power_efficient=$ENABLE_WQ_POWER_EFFICIENT
 compiler=$CLANG_EXPECT
 layout=${LAYOUT_RESULT:-skip}
+anykernel=$AK3_SHA
 anykernel_tools=$AK3_TOOLS_SHA
 kmi=$KMI_RESULT
+kmi_base=$KMI_BASE_STATE
 linux_version=$LINUX_VERSION
 EOF
 

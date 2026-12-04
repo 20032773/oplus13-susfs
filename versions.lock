@@ -12,6 +12,9 @@ component1=57f6030c8d4c8b3f11642bfaf279d99570e7aaec
 component1_main=eeeb52ea7be8d8613b34142e956a5c08e8aa433c
 component2=27dd26e169d1ccec7b4d48bb2d157aaa90bb18a5
 component3=48d9fdea643bcb41d204541400e9d8656b97a54f
+# 刷機包工具（AnyKernel3 master 與 arm64-tools）；沒有這兩行時沿用最新的 master / arm64-tools
+anykernel=41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+anykernel_tools=cc7d2cee9b1b4298f6ab8666eb4486dea342748c
 # 以下是當時的編譯選項（只供參考，USE_LOCK 不會自動套用，編譯時要選同樣的選項）
 # base_ref=kernel/lineage-24.0-lts  compiler=r596125  cpu_flag=-mcpu=oryon-1
 # bbrv3=1  kpm=1  net_extras=1  wq_power_efficient=1  rcu_lazy=0  component3_enabled=1  kmi_base=lineage-24.0
