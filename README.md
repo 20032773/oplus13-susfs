@@ -3,7 +3,7 @@
 一加 13（dodge）LineageOS 24 用的內核編譯專案。在 GitHub Actions 上編譯，產出只替換 boot 分區內核的 AnyKernel3 刷機包。
 
 - 內核：LOS 官方 6.6 內核原始碼 + 三個元件（component1、component2、component3）
-- 最佳化：ThinLTO + AutoFDO（AOSP Clang r563880c）
+- 最佳化：ThinLTO + AutoFDO（AOSP Clang r596125 = Clang 22.0.2，和 LOS 官方內核同一版；可選 r563880c）
 - 不改 KMI：每次編譯都和原版內核比對 vmlinux.symvers，CRC 有變動就不出包
 - 刷機包只寫 boot，不碰其他分區
 
@@ -68,7 +68,7 @@ SYNC_C2=1 scripts/sync_components.sh               # 連 component2 一起鏡像
 
 ```bash
 gh workflow run build.yml -R <帳號>/minatooplus13                    # 全部用預設值
-gh workflow run build.yml -R <帳號>/minatooplus13 -f use_lock=true   # 用 versions.lock 的已知正常組合
+gh workflow run build.yml -R <帳號>/minatooplus13 -f use_lock=true   # 用 versions.lock 的已知正常組合（commit 和編譯選項都照 lock）
 gh workflow run build.yml -R <帳號>/minatooplus13 -f kernel_ref=<LOS 的 12 碼 hash>
 gh run list -R <帳號>/minatooplus13 --workflow build.yml -L 5
 gh run watch <run-id> -R <帳號>/minatooplus13 --exit-status
@@ -86,7 +86,7 @@ gh run download <run-id> -R <帳號>/minatooplus13 -D out/run-<run-id>
 | `c3_ref` | `main` | component3 的 ref |
 | `kmi_check` | 開 | KMI 比對（另外編一份原版內核） |
 | `kmi_base_ref` | 自動 | 原版內核 ref；自動 = base 是 LOS 時用同一個 commit，否則 `lineage-24.0` |
-| `use_lock` | 關 | 改用 `versions.lock` 的 commit |
+| `use_lock` | 關 | 改用 `versions.lock` 的 commit 和編譯選項（編譯器、CPU 最佳化、BBRv3、KPM、網路功能、省電選項、component3）；KMI 比對、ccache、Release 仍照這裡選 |
 | `enable_bbg` | 開 | 啟用 component3 |
 | `kernel_repo` | 空白 | base repo；`self` = 本專案的分支（例如 `kernel/lineage-24.0-lts`） |
 | `components` | 開 | 關 = 不加三個元件的純內核 |
@@ -163,4 +163,4 @@ fastboot flash boot boot.img
 - [ ] 管理器顯示內核正常、功能完整，看得到 component2 版本
 - [ ] 用 1–2 天，觀察待機耗電和溫度
 
-確認都正常後，把這次的版本資訊 txt 裡的 commit 填進 `versions.lock`，並把 `verified` 改成 `yes`。
+確認都正常後，把這次的版本資訊 txt 裡的 commit、`anykernel` / `anykernel_tools` 和編譯選項（`compiler`、`cpu_flag`、`bbrv3`、`kpm`、`net_extras`、`wq_power_efficient`、`rcu_lazy`、`component3_enabled`、`power_patches`）填進 `versions.lock`，並把 `verified` 改成 `yes`。

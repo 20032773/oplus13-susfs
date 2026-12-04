@@ -18,6 +18,43 @@ retry() {
 	done
 }
 
+# lock_options <versions.lock>：把 lock 記錄的編譯選項轉成「變數=值」行（build.sh 與 workflow 共用）。
+# 鍵名和版本資訊 txt 相同；值是 none 代表空白。
+# 沒有任何選項鍵（舊格式）→ 不輸出、回傳 0；只有一部分或格式不對 → 印出原因、回傳 1。
+lock_options() {
+	local file=$1 m key var pattern val
+	local -a out=() missing=()
+	local -a map=(
+		'compiler CLANG_EXPECT ^r[0-9]+[a-z]?$'
+		'cpu_flag CPU_FLAG ^(none|-m(cpu|tune)=[a-z0-9.-]+)$'
+		'bbrv3 ENABLE_BBRV3 ^[01]$'
+		'kpm ENABLE_KPM ^[01]$'
+		'net_extras ENABLE_NET_EXTRAS ^[01]$'
+		'wq_power_efficient ENABLE_WQ_POWER_EFFICIENT ^[01]$'
+		'rcu_lazy ENABLE_RCU_LAZY ^[01]$'
+		'component3_enabled ENABLE_BBG ^[01]$'
+		'power_patches POWER_PATCHES ^(none|[a-z0-9_]+(,[a-z0-9_]+)*)$'
+	)
+	for m in "${map[@]}"; do
+		read -r key var pattern <<<"$m"
+		val=$(sed -n "s/^$key=//p" "$file" | head -n1 | tr -d '\r')
+		if [ -z "$val" ]; then missing+=("$key"); continue; fi
+		if ! [[ $val =~ $pattern ]]; then
+			printf '[x] versions.lock 的 %s=%s 格式不對\n' "$key" "$val" >&2
+			return 1
+		fi
+		[ "$val" = none ] && val=""
+		out+=("$var=$val")
+	done
+	[ ${#out[@]} -eq 0 ] && return 0
+	if [ ${#missing[@]} -gt 0 ]; then
+		printf '[x] versions.lock 缺少編譯選項：%s\n' "${missing[*]}" >&2
+		return 1
+	fi
+	# lock 記錄的是含三個元件的完整組合
+	printf '%s\n' "${out[@]}" COMPONENTS=1
+}
+
 # ---------------------------------------------------------------------------
 # 命名檢查：輸出物（uname、檔名、kernel.string、txt）不能出現的字。
 # 長字串用子字串比對；"su" 太短，只比對獨立的詞（前後不是英文字母）。

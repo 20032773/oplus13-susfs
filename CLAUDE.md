@@ -141,7 +141,7 @@ scripts/sync_components.sh                                   # 同步 component1
 MANAGER_VERSION=35200 scripts/sync_components.sh             # 換管理器
 SYNC_C2=1 scripts/sync_components.sh                         # 連 component2 一起鏡像
 gh workflow run build.yml -f kernel_ref=lineage-24.0 -f c1_ref=builtin -f kmi_check=true
-gh workflow run build.yml -f use_lock=true                   # 用已知正常的組合
+gh workflow run build.yml -f use_lock=true                   # 用已知正常的組合（commit + 編譯選項都照 lock）
 gh workflow run build.yml ... -f power_patches=s2idle        # 加省電補丁（實機一次只開一個）
 scripts/release_run.sh <run-id>                              # 實機確認正常的版本存成私人 Release（artifact 會過期）
 gh run list --workflow build.yml -L 5
@@ -184,6 +184,10 @@ disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核
   所以加了 scripts/layout_check.py：用 pahole 讀兩份 vmlinux 的 BTF，sock/sk_buff/inet_connection_sock/tcp_sock/tcp_skb_cb/
   tcp_congestion_ops/inet_sock/tcp_request_sock 每個原版欄位都要有相同位移與大小、總大小相同，否則失敗（報告 layout-check.txt）。
   rate_sample（72→88）、tcp_bbr_info（20→52）尾端變大，只報告。sm8750-modules 原始碼搜不到 first_tx_mstamp / delivered_mstamp。
+  2026-12-04 起嚴格清單的結構不一致一律失敗（以前沒開 BBRv3 時只警告）。
+  2026-12-04 修正 tcp_rate.c（tcp_skb_cb 的 tx.first_tx_mstamp / delivered_mstamp 縮成 u32 的後續）：tcp_rate_gen 的 ack_us 改用
+  tcp_stamp32_us_delta（prior_mstamp 來自 32 位元值；原寫法靠 u32 回傳值截斷剛好算對，但負值不會被夾成 0）；
+  tcp_rate_skb_sent 在 32 位元的 delivered_mstamp 剛好是 0 時改成 1（0 是「已經送達、不再取樣」的記號，每 71.6 分鐘會碰到一次 1 µs 的窗口）。
   開關：workflow enable_bbrv3（預設關），configs/bbrv3.config：TCP_CONG_BBR3=y、預設 bbr3（bbr v1 保留）。
 - 2026-11-29 加入（各自開關、預設關）：CPU_FLAG（workflow cpu_tune，預設 -mcpu=oryon-1；WildKernels 的 sm8750/sm8850 版本也用 -mcpu=oryon-1，
   實機開機實績多，所以從 -mtune 改成 -mcpu；可選 mtune-oryon-1 或 none）、
@@ -202,7 +206,8 @@ disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核
   - kernel/lineage-24.0-lts 加兩個上游修正（UPSTREAM，cherry-pick）：028f3d0168f8（icc debugfs devm_kstrdup/kfree 不一致）、
     493daf5bf2b9（icc debugfs 改用自己的讀寫函式）→ 消除 debugfs_create_str 的開機 WARNING。
   - BBRv3：bbr3_main 在私有狀態配置失敗時先重試 bbr3_init，再失敗改用 tcp_reno_cong_avoid，不會卡在初始 cwnd；kmalloc 加 __GFP_NOWARN。
-  - 排程改編正式組合（本專案 LTS 分支 + 全部功能，KMI 基準 LOS lineage-24.0），key 含 LTS/LOS/三元件與腳本設定雜湊。
+  - 排程改編正式組合（本專案 LTS 分支 + 全部功能，KMI 基準 LOS lineage-24.0），key 含 LTS/LOS/三元件與腳本設定雜湊
+    （2026-12-04 補上 sm8750-modules 和 component1 main：main 的 commit 數決定版本號）。
   - anykernel.sh：do.cleanuponabort=1（中止時清掉暫存檔，避免 recovery 殘留狀態）。
 - 手動觸發的 run 各自一個 concurrency group，可以同時編好幾版；排程只保留最新一次。
 - 2026-12-04 編譯流程：Actions checkout v7 / cache v6 / upload-artifact v7；job 上限 150 分鐘；
@@ -222,6 +227,9 @@ ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.ker
 - LOS OTA 會覆蓋 boot：從新的 /proc/version 抓 -g 後面的 hash 當 KERNEL_REF，在 Actions 重編、跑 KMI_CHECK，確認能開機後更新 versions.lock，
   並用 scripts/release_run.sh <run-id> 存成 Release。
 - versions.lock（2026-12-02 verified=yes）= 8-正式版（6.6.163，run 46253916717）。base 在本專案 kernel/lineage-24.0-lts，
-  所以 lock 多一個 base_repo= 鍵，USE_LOCK 時 build.sh 用它取代 KERNEL_REPO。lock 只鎖 commit，編譯選項（bbrv3、kpm、cpu_tune…）
-  記在 lock 的註解裡，觸發時要選一樣的。這個分支不要 force-push 蓋掉 4aaf7bc3，否則 lock 抓不到。
+  所以 lock 多一個 base_repo= 鍵，USE_LOCK 時 build.sh 用它取代 KERNEL_REPO。這個分支不要 force-push 蓋掉 4aaf7bc3，否則 lock 抓不到。
+  2026-12-04 起 lock 也記編譯選項（鍵名同 txt：compiler、cpu_flag、bbrv3、kpm、net_extras、wq_power_efficient、rcu_lazy、
+  component3_enabled、power_patches；none = 空白）。scripts/lib.sh 的 lock_options 把它們轉成環境變數，workflow（下載 Clang 之前）
+  和 build.sh（編譯器設定之前）都用它，USE_LOCK 時取代手動選項並強制 COMPONENTS=1；只寫一部分或格式不對會失敗，
+  完全沒寫（舊格式）時沿用手動選項並警告。KMI 比對、ccache、Release 仍照手動選。
 - 管理器更新：先 sync_components.sh 同步對應的 component1，確認 UAPI 一致再編。

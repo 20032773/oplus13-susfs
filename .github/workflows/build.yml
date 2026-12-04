@@ -36,7 +36,7 @@ on:
         default: ""
         required: false
       use_lock:
-        description: "使用 versions.lock（忽略上面的 ref）"
+        description: "使用 versions.lock（ref 和編譯選項都照 lock；KMI 比對、ccache、Release 仍照這裡選）"
         type: boolean
         default: false
       enable_bbg:
@@ -144,12 +144,21 @@ jobs:
           # LOS 原版分支只拿來當 KMI 比對的基準；LOS 有新 commit 時 KMI 比對會告訴我們要不要重新合併。
           lts=$(git "${auth[@]}" ls-remote "https://github.com/${{ github.repository }}.git" refs/heads/kernel/lineage-24.0-lts | cut -f1)
           los=$(git ls-remote "${KERNEL_REPO:-https://github.com/LineageOS/android_kernel_oneplus_sm8750}" refs/heads/lineage-24.0 | cut -f1)
+          # sm8750-modules 和 build.sh 一樣用 MODULES_REF（沒設定 = lineage-24.0），可以是分支、tag 或完整 commit
+          mref=${MODULES_REF:-lineage-24.0}
+          if [[ $mref =~ ^[0-9a-f]{40}$ ]]; then
+            mod=$mref
+          else
+            mod=$(git ls-remote https://github.com/LineageOS/android_kernel_oneplus_sm8750-modules "refs/heads/$mref" "refs/tags/$mref" | head -n1 | cut -f1)
+          fi
           c1=$(git "${auth[@]}" ls-remote "$C1_REPO" "refs/heads/${C1_PREFIX}builtin" | cut -f1)
+          # component1 的版本號用 main 分支的 commit 數計算，main 有新 commit 時版本號會變，也要重編
+          c1main=$(git "${auth[@]}" ls-remote "$C1_REPO" "refs/heads/${C1_PREFIX}main" | cut -f1)
           c2=$(git "${auth[@]}" ls-remote "${C2_REPO:-https://gitlab.com/simonpunk/susfs4ksu.git}" "refs/heads/${C2_PREFIX}gki-android15-6.6" | cut -f1)
           c3=$(git ls-remote https://github.com/vc-teahouse/Baseband-guard refs/heads/main | cut -f1)
-          [ -n "$lts" ] && [ -n "$los" ] && [ -n "$c1" ] && [ -n "$c2" ] && [ -n "$c3" ] || { echo "讀不到某個來源的 commit"; exit 1; }
-          echo "lts=$lts los=$los component1=$c1 component2=$c2 component3=$c3"
-          echo "key=seen-$(printf '%s %s %s %s %s %s' "$lts" "$los" "$c1" "$c2" "$c3" "${{ hashFiles('scripts/**', 'configs/**', 'patches/**', 'anykernel/**') }}" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
+          [ -n "$lts" ] && [ -n "$los" ] && [ -n "$mod" ] && [ -n "$c1" ] && [ -n "$c1main" ] && [ -n "$c2" ] && [ -n "$c3" ] || { echo "讀不到某個來源的 commit"; exit 1; }
+          echo "lts=$lts los=$los modules=$mod component1=$c1 component1_main=$c1main component2=$c2 component3=$c3"
+          echo "key=seen-$(printf '%s %s %s %s %s %s %s %s' "$lts" "$los" "$mod" "$c1" "$c1main" "$c2" "$c3" "${{ hashFiles('scripts/**', 'configs/**', 'patches/**', 'anykernel/**') }}" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
 
       - name: 查詢是否已編過
         id: seen
@@ -242,6 +251,18 @@ jobs:
               self) echo "KERNEL_REPO=https://github.com/${{ github.repository }}.git" >> "$GITHUB_ENV" ;;
               *) echo "KERNEL_REPO=${{ inputs.kernel_repo }}" >> "$GITHUB_ENV" ;;
             esac
+            # use_lock：編譯選項也照 versions.lock（編譯器要在下載 Clang 之前決定，所以這裡就先套用）
+            if [ "${{ inputs.use_lock }}" = "true" ]; then
+              . scripts/lib.sh
+              opts=$(lock_options versions.lock)
+              if [ -n "$opts" ]; then
+                echo "versions.lock 的編譯選項（取代手動選項）："
+                printf '%s\n' "$opts" | sed 's/^/  /'
+                printf '%s\n' "$opts" >> "$GITHUB_ENV"
+              else
+                echo "::warning::versions.lock 沒有記錄編譯選項，沿用手動選的選項"
+              fi
+            fi
           fi
 
       - name: 清出磁碟空間

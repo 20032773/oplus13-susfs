@@ -57,6 +57,15 @@ LOS_MODULES_REPO=https://github.com/LineageOS/android_kernel_oneplus_sm8750-modu
 : "${KMI_BASE_MODULES_REF:=}"              # 空白：跟 MODULES_REF 相同
 : "${USE_LOCK:=0}"
 : "${LOCK_FILE:=$ROOT/versions.lock}"
+# USE_LOCK=1：編譯選項也照 lock（鍵名同 txt），手動設定的選項不算數；
+# 舊格式的 lock 沒有這些鍵時沿用手動選項。要在下面的編譯器設定之前套用。
+LOCK_OPTS=""
+if [ "$USE_LOCK" = "1" ] && [ -f "$LOCK_FILE" ]; then
+	LOCK_OPTS=$(lock_options "$LOCK_FILE") || die "versions.lock 的編譯選項有問題（見上一行）"
+	while IFS= read -r _kv; do
+		if [ -n "$_kv" ]; then printf -v "${_kv%%=*}" '%s' "${_kv#*=}"; fi
+	done <<<"$LOCK_OPTS"
+fi
 : "${JOBS:=$(nproc 2>/dev/null || echo 2)}"
 : "${CLANG_EXPECT:=r596125}"                 # r596125 = Clang 22.0.2（LOS 官方內核用的版本）；r563880c = Clang 21
 : "${CLANG_DIR:=$ROOT/.cache/clang-$CLANG_EXPECT}"
@@ -336,6 +345,11 @@ if [ "$USE_LOCK" = "1" ]; then
 		log "versions.lock 指定內核來源：$KERNEL_REPO"
 	fi
 	grep -qE '^verified=yes' "$LOCK_FILE" || warn "versions.lock 標記為尚未實機確認（verified 不是 yes）"
+	if [ -n "$LOCK_OPTS" ]; then
+		log "versions.lock 編譯選項（取代手動選項）：$(printf '%s ' $LOCK_OPTS)"
+	else
+		warn "versions.lock 沒有記錄編譯選項，沿用手動選的選項"
+	fi
 	# AnyKernel3 也照 lock（舊的 lock 沒有這兩行時沿用 master / arm64-tools）
 	ak3_lock=$(lock_get anykernel); ak3_tools_lock=$(lock_get anykernel_tools)
 	[ -n "$ak3_lock" ] && AK3_REF=$ak3_lock
@@ -804,11 +818,12 @@ PY
 		"${LAYOUT_STRICT[@]}" -- "${LAYOUT_SOFT[@]}"; then
 		ok "結構體佈局一致"
 		LAYOUT_RESULT=pass
-	elif [ "$ENABLE_BBRV3" = "1" ]; then
-		die "BBRv3 改變了結構體佈局（見 layout-check.txt）"
 	else
-		warn "結構體佈局有差異（不是 BBRv3 造成的，見 layout-check.txt）"
-		LAYOUT_RESULT=diff
+		# 嚴格清單裡的結構有欄位移位 = 手機上的模組會讀錯欄位，不管是哪個改動造成的都不能出貨
+		# （只在報告清單的結構有差異時不會走到這裡）
+		hint=""
+		if [ "$ENABLE_BBRV3" = "1" ]; then hint="；有開 BBRv3，先檢查 patches/bbrv3"; fi
+		die "結構體佈局和原版不同（見 layout-check.txt$hint）"
 	fi
 	grep -q 'verified_unused=0 ' "$REPORT/kmi-summary.txt" || warn "KMI 有變動，但都在已驗證清單內（手機模組未引用）"
 	ok "KMI 一致"
