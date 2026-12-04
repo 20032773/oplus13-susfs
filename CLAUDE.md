@@ -102,6 +102,13 @@ build.sh 會自動檢查 uname、user@host、zip 檔名、kernel.string、txt �
 - make：ARCH=arm64 LLVM=1 LLVM_IAS=1 LOCALVERSION=，只編 Image。
 - AutoFDO：CLANG_AUTOFDO_PROFILE=<內核絕對路徑>/android/gki/aarch64/afdo/kernel.afdo + CONFIG_AUTOFDO_CLANG=y。
 - 驗證：kernel/sched/.core.o.cmd 要有 -fprofile-sample-use 和 -flto=thin。
+- ThinLTO 平行數（2026-12-04）：lld 預設只用實體核心數，build.sh 用 $SHIM/ld-jobs 包裝 ld.lld 加 --thinlto-jobs=$(nproc)（輸出和平行數無關）。
+- ccache（USE_CCACHE；workflow use_cache 預設開，排程也開）：$SHIM/cc-cache 包裝 clang（kmake 傳 CC=）。
+  - 原始檔含 .incbin 的（configs.c、system_certificates.S、vdso…）不走 ccache：被嵌入的檔案不在雜湊裡。
+  - 不用 ThinLTO 快取：upstream 2e083ef23431 就是因為同一個原因拿掉的。
+  - CCACHE_EXTRAFILES = AutoFDO profile；compiler_check = Clang 版本字串；原版內核（KMI 比對）不走 ccache。
+  - 任何設定變動（含 CMDLINE）都會改到 autoconf.h、全部未命中；只有設定完全相同（例如每晚的正式組合）才有效。
+  - 未命中超過 300 個檔案才存新的快取（key ccache-v1-<clang>-<run_id>，用前綴還原最新一份）。
 
 ## 模組簽章
 - 刪除 android/abi_gki_protected_exports_*（自編 Image 的簽章金鑰不同，system_dlkm 模組會被當成未簽章；清單 512 個符號含 bluetooth.ko 的 bt_*）。
@@ -115,11 +122,16 @@ build.sh 會自動檢查 uname、user@host、zip 檔名、kernel.string、txt �
   sukisu_super_container_of、sukisu_super_find_struct）。
 - 先前實測（GitHub 鏡像 builtin 4bec532 + v2.4.0 + component3 on 6.6.144）：16,717 個符號 CRC 一致、多 4 個 sukisu_*；2 核約 17 分鐘、Image 約 32 MB。
   換成自架站 builtin caa5113e 後要重新驗證。
+- 原版比對資料快取（2026-12-04）：原版的 vmlinux.symvers 與結構體佈局（layout_check.py dump 成 layout.json）
+  只取決於原版 / modules commit、編譯器、pahole 版本、gen_config 與 kmake 的內容、layout_check.py 和結構清單，key 是這些的組合。
+  存在 .cache/kmi-base/<key>/（最多留 3 組），Actions cache key kmi-base-v1-<key>，用前綴還原最新一份；命中就不重編原版（省約 28 分鐘）。
+  txt 的 kmi_base=cache / built / skipped。
 
 ## AnyKernel3
 - 從 https://github.com/osm0sis/AnyKernel3 只取 tools、META-INF、LICENSE，加 anykernel/anykernel.sh 和 Image；zip 裡不能有 README 或帶元件名稱的檔案。
   （tools/magiskboot 是 AnyKernel3 的打包工具，不是元件，必須保留。）
 - BLOCK=boot、IS_SLOT_DEVICE=1、split_boot + flash_boot、do.modules=0、do.systemless=0、do.devicecheck=1。
+- AK3 master 與 arm64-tools 的 commit 記在 versions.lock（anykernel=、anykernel_tools=），USE_LOCK 時照用；txt 也會記 anykernel=。
 - device.name：dodge、OP5D0DL1、OP5D55L1（2026-11-24 LOS nightly 的 getprop：ro.product.device=ro.build.product=OP5D0DL1、
   ro.product.vendor.device=OP5D55L1）。recovery 下的屬性值還沒驗證，等使用者貼結果再補。
 
@@ -130,6 +142,8 @@ MANAGER_VERSION=35200 scripts/sync_components.sh             # 換管理器
 SYNC_C2=1 scripts/sync_components.sh                         # 連 component2 一起鏡像
 gh workflow run build.yml -f kernel_ref=lineage-24.0 -f c1_ref=builtin -f kmi_check=true
 gh workflow run build.yml -f use_lock=true                   # 用已知正常的組合
+gh workflow run build.yml ... -f power_patches=s2idle        # 加省電補丁（實機一次只開一個）
+scripts/release_run.sh <run-id>                              # 實機確認正常的版本存成私人 Release（artifact 會過期）
 gh run list --workflow build.yml -L 5
 gh run watch <run-id> --exit-status
 gh run view <run-id> --log-failed
@@ -154,6 +168,12 @@ gh run download <run-id> -D out/run-<run-id>
   實際衝突 36 個：Documentation bindings（保留 LOS 符號連結）、19 個 =m 高通驅動（保留 LOS）、kernel/dma/swiotlb.c（採上游 vaddr 參數，NONLINEAR 呼叫改傳 tlb）。
   android15-6.6-lts 不保證 KMI：70 CRC 變動、18 移除。scripts/kmi_scan.py 掃 992 個手機模組，只有 __tty_port_tty_hangup 被用到（cdc_acm、usbserial、rfcomm）→ 在 tty_port.c 補回相容匯出（同原型、同 CRC）；
   其餘 165 個（含新增）列在 configs/kmi-verified.txt，KMI 比對只放行清單內的。LOS 更新模組或換 base 後要重跑 kmi_scan.py。
+- 2026-12-04 從 ACK android15-6.6 挑進上游修正（cherry-pick，內容和 ACK 逐字相同，patch-id 一致）：
+  android_f_accessory ×5（12-01 的 UAF 等修正）、fuse-bpf ×2、vmscan ×2（cgroup 漸進式走訪、重試時重設 priority）、
+  kvmalloc 快速路徑、pm_wq WQ_UNBOUND。歷史分支 lineage-24.0-lts = 5eefcfc7a345，推上去的快照 ee750d7（父 commit 4aaf7bc3）。
+  erofs LZ4 rolling（3fbfba0b884f）、scsi MODE SENSE（33e76063c7f9）已經跟著 6.6.163 進來。
+  vmscan 修正在 struct scan_control 中間加了一個位元欄位：LOS sm8750-modules（95464088）完全沒用到 scan_control 或相關 vendor hook。
+  之後 LOS 合併含這些修正的 ASB 時，合併會自動對上（內容相同）。
 ### B. 選用功能（各自開關、預設關、一次只開一個、每項都跑 KMI_CHECK）
 RCU lazy（開機參數，ENABLE_RCU_LAZY）、BBRv3（WildKernels/kernel_patches android15-6.6 backport）、
 省電小補丁（WildKernels/kernel_patches/common：avoid_extra_s2idle_wake_attempts、minimise_wakeup_time、add_limitation_scaling_min_freq、
@@ -185,11 +205,22 @@ disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核
   - 排程改編正式組合（本專案 LTS 分支 + 全部功能，KMI 基準 LOS lineage-24.0），key 含 LTS/LOS/三元件與腳本設定雜湊。
   - anykernel.sh：do.cleanuponabort=1（中止時清掉暫存檔，避免 recovery 殘留狀態）。
 - 手動觸發的 run 各自一個 concurrency group，可以同時編好幾版；排程只保留最新一次。
+- 2026-12-04 編譯流程：Actions checkout v7 / cache v6 / upload-artifact v7；job 上限 150 分鐘；
+  artifact 保留：排程 14 天、手動 90 天、編譯報告 30 天（正式版用 release_run.sh 存成 Release）；ls-remote / fetch 失敗會重試。
+- 省電補丁（2026-12-04，patches/power，WildKernels common 改寫成適用 6.6.163；workflow power_patches 逗號分隔，預設空白、排程不加；
+  實機一次只開一個比較；txt 記 power_patches=）：
+  - s2idle = avoid_extra_s2idle_wake_attempts：同一次休眠只呼叫一次 s2idle_wake。
+  - alarmtimer = minimise_wakeup_time：鬧鐘 2 秒內到期而中止休眠時，只保持喚醒到鬧鐘觸發。
+    改成限制在 1 ms ~ 2 s：原補丁在鬧鐘已到期（min ≤ -2 ms）時會變成超長逾時，讓手機一直不休眠。
+  - minfreq_limit = add_limitation_scaling_min_freq + re_write 合併：新增 policyX/scaling_min_freq_limit，限制最低頻率的上限。
+    加了鎖、寫入後立即生效；預設不限制，沒寫入數值就沒有作用（不改頻率表，符合規則 1）。
+  - cache_hot_buddy = disable_cache_hot_buddy：6.6 EEVDF 沒開 NEXT_BUDDY，效果很小。
 ### C. 執行階段模組（和內核分開，中性命名）
 ZRAM 改 lz4：zram 是 LOS 模組，大小 RAM 75%、上限 6 GB，由 init.kernel.post_boot-memory.sh 設定。
 需 swapoff → reset → comp_algorithm → disksize → mkswap → swapon，時機在 LOS 腳本之後。先跟使用者討論。
 ### D. 每次更新
-- LOS OTA 會覆蓋 boot：從新的 /proc/version 抓 -g 後面的 hash 當 KERNEL_REF，在 Actions 重編、跑 KMI_CHECK，確認能開機後更新 versions.lock。
+- LOS OTA 會覆蓋 boot：從新的 /proc/version 抓 -g 後面的 hash 當 KERNEL_REF，在 Actions 重編、跑 KMI_CHECK，確認能開機後更新 versions.lock，
+  並用 scripts/release_run.sh <run-id> 存成 Release。
 - versions.lock（2026-12-02 verified=yes）= 8-正式版（6.6.163，run 46253916717）。base 在本專案 kernel/lineage-24.0-lts，
   所以 lock 多一個 base_repo= 鍵，USE_LOCK 時 build.sh 用它取代 KERNEL_REPO。lock 只鎖 commit，編譯選項（bbrv3、kpm、cpu_tune…）
   記在 lock 的註解裡，觸發時要選一樣的。這個分支不要 force-push 蓋掉 4aaf7bc3，否則 lock 抓不到。
