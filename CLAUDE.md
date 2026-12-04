@@ -180,6 +180,8 @@ gh run download <run-id> -D out/run-<run-id>
 RCU lazy（開機參數，ENABLE_RCU_LAZY）、BBRv3（WildKernels/kernel_patches android15-6.6 backport）、
 省電小補丁（WildKernels/kernel_patches/common：avoid_extra_s2idle_wake_attempts、minimise_wakeup_time、add_limitation_scaling_min_freq、
 disable_cache_hot_buddy）、Re-Kernel（優先用模組載入，不編進內核）。ADIOS 先不做。
+- RCU lazy：使用者 2026-12-04 決定不用（怕騎車時導航、測速 App 受影響）。正式版、排程、versions.lock 都維持 rcu_lazy=0，
+  不要再提議開啟；workflow 的 enable_rcu_lazy 選項保留但不使用。測試版 run 47317437035（20261204-1854）不刷。
 - BBRv3（2026-11-29，使用者同意在這一項破例規則 11）：patches/bbrv3/0001-bbrv3-android15-6.6.163.patch
   = WildKernels（fatalcoder524）android15-6.6 KABI 版，改成適用 6.6.163（Kconfig 上下文、tcp_ack 第一個 TLP 呼叫點補 &rs、去掉一個註解錯字 hunk），
   另補 bbr3_cwnd_event 的 NULL 檢查（bbr3_init 的 GFP_ATOMIC kmalloc 失敗時會 panic）。原補丁用 __GENKSYMS__ 包結構體修改，
