@@ -107,8 +107,10 @@ build.sh 會自動檢查 uname、user@host、zip 檔名、kernel.string、txt �
   - 原始檔含 .incbin 的（configs.c、system_certificates.S、vdso…）不走 ccache：被嵌入的檔案不在雜湊裡。
   - 不用 ThinLTO 快取：upstream 2e083ef23431 就是因為同一個原因拿掉的。
   - CCACHE_EXTRAFILES = AutoFDO profile；compiler_check = Clang 版本字串；原版內核（KMI 比對）不走 ccache。
-  - 任何設定變動（含 CMDLINE）都會改到 autoconf.h、全部未命中；只有設定完全相同（例如每晚的正式組合）才有效。
+  - 設定變動會改到 autoconf.h，direct 模式失效，但 ccache 會改比對前處理後的內容，所以只有真的用到那個選項的檔案才未命中
+    （實測：只改 CMDLINE 的 RCU lazy 版未命中 8 個；四個省電補丁未命中 12 個）。換編譯器、AutoFDO profile 或 CPU_FLAG 才會全部重編。
   - 未命中超過 300 個檔案才存新的快取（key ccache-v1-<clang>-<run_id>，用前綴還原最新一份）。
+  - 實測耗時（2026-12-04，2 核）：沒有快取 74.5 分鐘（主要內核 42.5 + 原版 27.9）；兩份快取都命中 17.5～19 分鐘（主要內核 13～15）。
 
 ## 模組簽章
 - 刪除 android/abi_gki_protected_exports_*（自編 Image 的簽章金鑰不同，system_dlkm 模組會被當成未簽章；清單 512 個符號含 bluetooth.ko 的 bt_*）。
