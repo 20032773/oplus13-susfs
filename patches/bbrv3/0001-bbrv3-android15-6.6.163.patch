@@ -25,7 +25,7 @@ index 0a1e455..4ed8c2e 100644
  #define	TCP_ECN_DEMAND_CWR	4
  #define	TCP_ECN_SEEN		8
 +#define	TCP_ECN_LOW				16
-+#define	TCP_ECN_ECT_PERMANENT	3
++#define	TCP_ECN_ECT_PERMANENT	32
  
  enum tcp_tw_status {
  	TCP_TW_SUCCESS = 0,
@@ -75,7 +75,7 @@ index 0a1e455..4ed8c2e 100644
 +#define TCPCB_IN_FLIGHT_BITS 20
 +#define TCPCB_IN_FLIGHT_MAX ((1U << TCPCB_IN_FLIGHT_BITS) - 1)
 +					u32 in_flight:20, /* packets in flight at transmit */
-+			    		unused2:12;
++						unused2:12;
 +				};
 +			};
 +			union {
@@ -2427,7 +2427,7 @@ index 0000000..87dbe1d
 +	*bbr3_ptr = bbr;
 +
 +	bbr->skb_marked_lost = bbr3_skb_marked_lost;
-+	
++
 +	bbr->initialized = 1;
 +
 +	bbr->init_cwnd = min(0x7FU, tcp_snd_cwnd(tp));

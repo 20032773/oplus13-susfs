@@ -79,7 +79,7 @@ on:
         type: boolean
         default: false
       power_patches:
-        description: "省電補丁（逗號分隔：s2idle、alarmtimer、minfreq_limit、cache_hot_buddy；空白 = 不加）"
+        description: "省電補丁（逗號分隔：s2idle、alarmtimer、minfreq_limit；空白 = 不加）"
         default: ""
         required: false
       use_cache:

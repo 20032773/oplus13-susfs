@@ -5,7 +5,7 @@
 verified=yes
 verified_date=2026-12-02
 note=8-正式版 minatooplus13-6.6.163-20261129-1942（run 46253916717），2026-11-29 刷入，日常 + 騎車導航實機使用穩定
-base_repo=https://github.com/20032773/minatooplus13.git
+base_repo=https://github.com/20032773/oplus13-susfs.git
 base=4aaf7bc3c3083f6ba5fe98a638df0394f2b139b3
 modules=95464088e045bdbe2c81d2f8e27dcfc8698a0df1
 component1=57f6030c8d4c8b3f11642bfaf279d99570e7aaec
